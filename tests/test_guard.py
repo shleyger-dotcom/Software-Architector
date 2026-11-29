@@ -257,7 +257,12 @@ class GuardTest(GuardBase):
         self.assertIn("@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}", ci)
         self.assertNotRegex(ci, r"claude-code(?!@)\s")
         self.assertIn("python -m compileall", ci)
-        self.assertRegex(ci, r"uses: actions/[\w-]+@v\d+")
+        # every action at a release's commit SHA with its version beside it: a moved tag cannot change what runs
+        uses = re.findall(r"uses: (\S+)(.*)", ci)
+        self.assertTrue(uses)
+        for ref, rest in uses:
+            self.assertRegex(ref, r"^[\w-]+/[\w-]+@[0-9a-f]{40}$", ref)
+            self.assertRegex(rest, r"^\s+# v\d+\.\d+\.\d+$", ref)
 
     def test_web_tools_reach_the_guard(self):
         hooks = json.loads((Path(__file__).resolve().parents[1] / "hooks" / "hooks.json").read_text("utf-8"))
