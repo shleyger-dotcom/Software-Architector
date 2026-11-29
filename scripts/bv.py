@@ -841,7 +841,8 @@ def agent_stop(root, st, kind, since, ticket=None, answered=False):
 
 
 def agent_finished_since(root, st, kind, since, ticket=None):
-    return agent_stop(root, st, kind, since, ticket) is not None
+    # an empty stop (cut by a limit or an error) carries no verdict: it is no review
+    return agent_stop(root, st, kind, since, ticket, answered=True) is not None
 
 
 def remove_clone(tmp):
@@ -1459,13 +1460,14 @@ def cmd_tickets(root, st, extra=None):
     # a run-level bound: each F ticket gets its own repair limits, so only a count per stage ends the loop.
     # Keyed by the stage alone: re-entering it gives nothing back; only `bv reopen` (a new brief) starts over
     sid = next((s["id"] for s in st["stages"] if s["status"] == "active"), "-")
-    new_fix = [t["id"] for t in tickets if t["id"].startswith("F") and t["id"] not in old]
+    # in review and acceptance every new ticket is a repair, whatever its name: `07-fix.md` counts like `F2`
+    new_fix = [t["id"] for t in tickets if t["id"] not in old and (t["id"].startswith("F") or sid in ("review", "final"))]
     used = st.setdefault("fixRounds", {}).get(sid, 0)
     extended = (st.get("extraRounds") or {}).get(sid)
     if used + len(new_fix) > MAX_FIX_ROUNDS + bool(extended):
         # one more round per stage, only on the user's word: the guard has Claude Code ask them before this call runs
         if extra is None or extended or used + len(new_fix) > MAX_FIX_ROUNDS + 1:
-            raise Fail(f"repair rounds used up: {used} F tickets in stage {sid} of this run, limit "
+            raise Fail(f"repair rounds used up: {used} repair tickets in stage {sid} of this run, limit "
                        f"{MAX_FIX_ROUNDS + bool(extended)} — stop repairing and close honestly: "
                        f"`bv finish --not-accepted --result \"<what really works>\"`, and tell the user first"
                        + ("" if extended or st["mode"] == "full" else
@@ -1541,7 +1543,9 @@ def cmd_ticket(root, st, a):
         elif a.action == "fail":
             t.update(status="failed", finishedAt=now())
         elif a.action == "reset":
-            t.update(status="pending", startedAt=None, finishedAt=None, commit="", contract=None, proof=None, committedAt=None)
+            # a fresh start: nothing of the dropped attempt may close a requirement or stand for its proof
+            t.update(status="pending", startedAt=None, finishedAt=None, commit="", contract=None, proof=None, committedAt=None,
+                     placeholders=[], audit=None, tests=None, note="")
         if a.note:
             t["note"] = a.note
         log(st, "ticket", id=t["id"], action=a.action, note=a.note)
@@ -1581,6 +1585,11 @@ def commit_preconditions(root, st, a):
         raise Fail("0 passed tests: an empty set counts as red")
     if not st.get("checkCmd"):
         raise Fail("no check command: `bv set checkCmd=…`")
+    for p in a.also or []:  # `--also` is staged unaudited: only a dependency manifest, never another zone
+        why = zone_problem(p) or (None if Path(p.replace("\\", "/")).name.lower() in guard.DEP_FILES else
+                                  "only a dependency manifest or lock file (package.json, poetry.lock, …)")
+        if why:
+            raise Fail(f"--also {p}: {why}")
     down = downgrades(root, st, t, a)
     if down and not (a.external or "").strip():
         raise Fail(f"{', '.join(down)} is already done: it can move to placeholder only because of an external service that in "

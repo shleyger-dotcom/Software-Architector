@@ -871,6 +871,53 @@ class FixRoundTest(Base):
         self.assertIn("mode full", self.fails("tickets", "--extra-round", "the cause is found"))
         self.assertNotIn("F3", [t["id"] for t in self.state()["tickets"]])
 
+    def test_a_repair_ticket_with_a_plain_number_counts_too(self):
+        self.init("full")
+        self.write_manifest()
+        self.write_ticket("01", reqs="R01", zone="`src/a/`")
+        self.write_ticket("02", reqs="R02, S01", deps="01", zone="`src/b/`", wave=2)
+        self.bv("stage", "spec", "start")
+        self.bv("stage", "plan", "start")
+        self.bv("tickets")  # the plan itself is no repair
+        p = self.root / ".software-architector" / "state.json"
+        st = self.state()
+        for s in st["stages"]:  # the run is in code review, where a new ticket can only be a repair
+            s["status"] = "active" if s["id"] == "review" else "done"
+        p.write_text(json.dumps(st), "utf-8")
+        for n in (7, 8):
+            self.write_ticket(f"0{n}", slug="fix", reqs="R01", zone=f"`src/f{n}/`", wave=3)
+            self.bv("tickets")
+        self.write_ticket("09", slug="fix", reqs="R01", zone="`src/f9/`", wave=3)
+        self.assertIn("--not-accepted", self.fails("tickets"))
+        self.assertNotIn("09", [t["id"] for t in self.state()["tickets"]])
+
+    def test_reset_drops_everything_of_the_old_attempt(self):
+        self.to_build()
+        self.bv("ticket", "01", "start")
+        self.returned("01", "R01 placeholder — no API key | R01.1 done")
+        st = self.state()
+        bv.find_ticket(st, "01").update(audit={"findings": []}, tests={"passed": 3, "failed": 0}, note="old")
+        (self.root / ".software-architector" / "state.json").write_text(json.dumps(st), "utf-8")
+        self.bv("ticket", "01", "reset")
+        t = bv.find_ticket(self.state(), "01")
+        self.assertEqual((t["status"], t["placeholders"], t["audit"], t["tests"], t["note"], t["contract"]),
+                         ("pending", [], None, None, "", None))
+
+
+@unittest.skipUnless(bv.shutil.which("node"), "node is not installed: the dashboard's script is not run")
+class DashboardPageTest(unittest.TestCase):
+    def test_the_agent_result_survives_an_empty_second_stop(self):
+        page = (Path(bv.__file__).resolve().parent / "dashboard.html").read_text("utf-8")
+        line = next(l for l in page.splitlines() if l.startswith("const agentLast = "))
+        script = line + """
+const handback = [{k: "tool", tool: "SubagentHandback", last: "verdict"}, {k: "agent-stop"}];
+const stops = [{k: "agent-stop", last: "a"}, {k: "agent-stop", last: "b"}];
+console.log(JSON.stringify([agentLast(handback), agentLast(stops), agentLast([{k: "tool", tool: "Bash", last: "x"}]) ?? null]));
+"""
+        r = subprocess.run(["node", "-e", script], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), ["verdict", "b", None])
+
 
 class ServerTest(Base):
     def test_web_opens_a_running_dashboard_or_starts_one(self):

@@ -747,6 +747,34 @@ class ProcessCannotBeSkippedTest(Delivery):
         self.agent_ran("bv-reviewer", "Review of ticket 01")
         self.bv("ticket", "01", "done")
 
+    def test_a_reviewer_that_stopped_without_an_answer_did_not_review(self):
+        self.plan(review="yes — money")
+        self.build()
+        self.agent_ran("bv-reviewer", "Review of ticket 01", last="")  # cut by a limit or an error: an empty stop
+        self.assertIn("bv-reviewer", self.fails("ticket", "01", "done"))
+        self.agent_ran("bv-reviewer", "Review of ticket 01", last="BLOCKING: none")
+        self.bv("ticket", "01", "done")
+        self.bv("stage", "review", "start")
+        self.agent_ran("bv-reviewer", "branch review", last="")
+        self.bv("audit")
+        self.bv("verify")
+        self.assertIn("not confirmed", self.fails("stage", "final", "start"))
+
+    def test_also_commits_only_a_dependency_manifest(self):
+        self.plan()
+        self.bv("ticket", "01", "start")
+        self.write_code()
+        self.touch("other/thing.py", "X = 1\n")
+        self.touch("requirements.txt", "")
+        self.returned()
+        for also in (".", "other/thing.py", "../outside/package.json", "*.lock", ".software-architector/state.json"):
+            self.assertIn(f"--also {also}", self.fails("commit", "01", "--tests", "1/0", "--also", also), also)
+        self.bv("commit", "01", "--tests", "1/0", "--also", "requirements.txt")
+        files = subprocess.run(["git", "show", "--name-only", "--format=", "HEAD"], cwd=self.root, capture_output=True,
+                               text=True, encoding="utf-8").stdout.split()
+        self.assertIn("requirements.txt", files)
+        self.assertNotIn("other/thing.py", files)
+
     def test_branch_review_cannot_be_skipped_or_faked(self):
         self.plan()
         self.build()

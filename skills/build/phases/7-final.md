@@ -8,7 +8,7 @@ Phase 6 left G5 green on HEAD; run it again only when the code moved since (`bv 
 Red → **Repair round** (below).
 
 ## 2. Blind acceptance (G4) and ADR — one message
-- Before launching: `bv blind-clone` prints the clone path. It is HEAD's files without `.software-architector` and without git history (a raw clone carries the spec and manifest in its commits, and `git log -p` would show them). It replaces the previous blind clone; `bv finish` removes it. The hook lets `bv-blind` write only inside it and keeps it out of the working folder.
+- Before launching: `bv blind-clone` prints the clone path. It is HEAD's files without `.software-architector` and without git history (a raw clone carries the spec and manifest in its commits, and `git log -p` would show them). It replaces the previous blind clone; `bv finish` removes it. The hook lets `bv-blind` write only inside it and keeps it out of the working folder: each of its shell commands must start with `cd "<clone>"`.
 - `software-architector:bv-blind`: the clone path (not the project path), all brief files of the run (with "Additions") and the list of live requirement IDs with their quotes, `S##` scenarios first. The hook keeps it out of `.software-architector/`.
 - T2+: `software-architector:bv-adr` in the same message: `spec.md`, `manifest.md`, `interfaces.md`, `notes.md`.
 

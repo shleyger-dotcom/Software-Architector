@@ -194,7 +194,8 @@ class GuardTest(GuardBase):
         self.assertIsNone(self.decide("Read", file_path=self.p(".env.example")))
 
     def test_git_global_options_and_env_search(self):
-        for cmd in ("git -C . push", "git -c user.name=x push origin main", "git --no-pager stash"):
+        for cmd in ("git -C . push", "git -c user.name=x push origin main", "git --no-pager stash",
+                    'git -C "my dir" push', "git --git-dir='a b/.git' push", 'git -c "user.name=a b" -C "x y" push'):
             self.assertIsNotNone(self.decide("Bash", "bv-executor", command=cmd), cmd)
         self.assertIsNone(self.decide("Bash", "bv-executor", command="git -C sub status"))
         self.assertIsNotNone(self.decide("Grep", pattern="KEY", path=self.p(".env")))
@@ -202,6 +203,13 @@ class GuardTest(GuardBase):
         self.assertIsNotNone(self.decide("Glob", pattern="**/.env"))
         self.assertIsNone(self.decide("Grep", pattern="KEY", path=self.p("src")))
         self.assertIsNone(self.decide("Grep", pattern="KEY", glob=".env.example"))
+
+    def test_a_heredoc_piped_into_a_program_is_code(self):
+        self.assertIn("git push", self.decide("Bash", command="cat <<'E' | bash\ngit push origin main\nE"))
+        self.assertIn("git push", self.decide("Bash", "bv-executor", command="cat <<E |sh\ngit push\nE"))
+        for cmd in ("Python - <<'E'\nimport shutil\nshutil.rmtree('src')\nE", "NODE <<'E'\nrequire('fs').rmSync('src')\nE"):
+            self.assertIn("only reads", self.decide("Bash", "bv-reviewer", command=cmd), cmd)
+        self.assertIsNone(self.decide("Bash", command="cat <<'E' > /tmp/msg.txt\ngit push is the user's\nE"))  # data
 
     def test_nested_shell_is_checked_for_writes(self):
         for cmd in ('bash -c "echo x > src/a.py"', "sh -c 'sed -i s/a/b/ f'", 'eval "rm f"', "bash <<'E'\necho x > f\nE",
@@ -518,14 +526,27 @@ class BlindIsolationTest(GuardBase):
 
     def test_blind_works_in_its_clone_and_writes_only_there(self):
         c = self.clone.as_posix()
-        for cmd in (f"cd {c} && npm install && npm test", f"echo x > {c}/out.txt", f"node {c}/app.js > {c}/run.log 2>&1"):
+        for cmd in (f"cd {c} && npm install && npm test", f"cd {c} && echo x > out.txt",
+                    f"cd {c} && node app.js > run.log 2>&1", f'cd "{self.clone}" && cd web && npm test'):
             self.assertIsNone(self.decide("Bash", "bv-blind", command=cmd), cmd)
         self.assertIsNone(self.decide("Grep", "bv-blind", pattern="def", path=c))
         for cmd in (f"cat {self.root.as_posix()}/src/a.py", f"cd {self.root} && npm test", "echo x > /tmp/elsewhere.txt",
                     f"cd {c} && python -c \"open('x','w')\"", f"echo x > {self.root.as_posix()}/src/a.py"):
             self.assertIsNotNone(self.decide("Bash", "bv-blind", command=cmd), cmd)
         self.st = {**self.st, "blindClone": None}
-        self.assertIn("bv blind-clone", self.decide("Bash", "bv-blind", command=f"echo x > {c}/out.txt"))
+        self.assertIn("bv blind-clone", self.decide("Bash", "bv-blind", command=f"cd {c} && echo x > out.txt"))
+
+    def test_blind_shell_cannot_read_the_working_folder_through_relative_paths(self):
+        c = self.clone.as_posix()
+        for cmd in ("git log -p", "cat src/app.py", "find . -name 'manifest*'", f"ls; cd {c} && ls",
+                    f"cd {c} && cat ../../x", f"cd {c} && cd {self.root.parent.as_posix()} && ls", f"cd {c}; cd -",
+                    f"cd {c} && cat $OLDPWD/src/a.py", f"cd {c} && cd && ls", f"cd {c} && cat ~/notes.txt",
+                    f"cd {c} && cd $CLAUDE_PROJECT_DIR && git log -p"):
+            self.assertIn("inside its clone", self.decide("Bash", "bv-blind", command=cmd), cmd)
+        # a shell already in the clone needs no cd
+        data = {"tool_name": "Bash", "tool_input": {"command": "npm test"}, "cwd": str(self.clone),
+                "agent_id": "a1", "agent_type": "software-architector:bv-blind"}
+        self.assertIsNone(guard.decide(data, self.root, self.st))
 
 
 class OutsideTheProjectTest(GuardBase):

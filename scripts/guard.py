@@ -97,7 +97,7 @@ SHELL_FED = re.compile(r"(?:^|[;&|(])\s*(?:[^\s;&|]*[/\\])?(?:bash|sh|zsh)(?:\.e
 # a quoted string is skipped whole (so `grep "touch"` and `node -e "a>b"` are not writes); a bare `>` yields its target
 SHELL_TOKEN = re.compile(QUOTED.pattern + r"|(?<![>&<])>>?\s*(?!&)(?:\"([^\"]*)\"|'([^']*)'|([^\s;&|<>]+))")
 INTERPRETER = re.compile(r"(?:^|[;&|(\n])\s*(?:[^\s;&|]*[/\\])?(?:node|nodejs|deno|bun|python3?|py|bash|sh|pwsh|powershell)"
-                         r"(?:\.exe)?\b")
+                         r"(?:\.exe)?\b", re.I)  # Windows runs `Python` and `NODE.EXE` too
 INLINE_WRITE = re.compile(r"writeFile|appendFile|createWriteStream|rmSync|unlinkSync|renameSync|write_text|write_bytes|"
                           r"shutil\.(?:copy|move|rmtree)|\bopen\([^)]*(?:,|mode\s*=)\s*['\"][wax+]|\.open\(\s*['\"][wax]|"
                           r"\bos\.(?:remove|unlink|rename|replace|makedirs|mkdir|rmdir|system)\b|"
@@ -428,6 +428,35 @@ def check_blind(st, targets, cmd):
     return None
 
 
+CD = re.compile(r"(?:^|&&|\|\||[;&|(\n])\s*(?:cd|chdir|pushd|Set-Location|sl|Push-Location)\b"
+                r"(?:\s+(?:-\w+\s+)*(\"[^\"]*\"|'[^']*'|[^\s;&|)]+))?", re.I)
+# a way back to the working folder from inside the clone: `..`, the folder the shell came from, the home folder
+BLIND_ESCAPE = re.compile(r"(?:^|[\s/\\'\"=:(])\.\.(?=$|[\s/\\'\";&|)])|\$\{?(?:OLDPWD|CLAUDE_PROJECT_DIR|HOME)\b|"
+                          r"\$env:(?:USERPROFILE|HOMEPATH|HOME)\b|%(?:USERPROFILE|HOMEPATH|CD)%|(?:^|[\s'\"=(])~(?=$|[\s/\\'\"])", re.I)
+
+
+def check_blind_shell(st, cmd, cwd):
+    """bv-blind's shell starts in the working folder, where `git log -p` and `cat src/…` read the run: every command
+    runs in the clone, entered by its first `cd`, and never leaves it."""
+    clone = st.get("blindClone")
+    if not clone:
+        return "bv-blind works only in its clone, and there is none: `bv blind-clone`"
+    clone = Path(clone).resolve()
+    why = (f"bv-blind runs every command inside its clone: start it with `cd \"{clone.as_posix()}\" && …` "
+           f"and use paths inside the clone only")
+    base, cds = Path(cwd).resolve(), list(CD.finditer(cmd))
+    if BLIND_ESCAPE.search(cmd):
+        return why
+    if not is_under(base, clone) and not (cds and not cmd[:cds[0].start()].strip()):  # nothing runs before the first cd
+        return why
+    for m in cds:
+        p = resolve(base, (m.group(1) or "").strip("\"'")) if m.group(1) and m.group(1) != "-" else None
+        if p is None or not is_under(p.resolve(), clone):
+            return why
+        base = p.resolve()
+    return None
+
+
 def check_bv_set(cmd, root):
     """`bv set checkCmd="…"` hands the text to bv to run later: the same rails apply to it now."""
     if not BV_SET.search(dequote(cmd)):
@@ -446,9 +475,13 @@ def check_bv_set(cmd, root):
 def without_data(cmd):
     """A heredoc body is data (file text, a contract) unless it feeds an interpreter: there it is code."""
     def keep(m):
-        line = cmd[cmd.rfind("\n", 0, m.start()) + 1:m.start()]
-        return m.group(0) if INTERPRETER.search(line) else ""
+        return m.group(0) if INTERPRETER.search(heredoc_line(cmd, m)) else ""
     return HEREDOC.sub(keep, cmd)
+
+
+def heredoc_line(cmd, m):
+    """The line that opens a heredoc, its marker included: `python <<E` and `cat <<E | bash` both feed a program."""
+    return cmd[cmd.rfind("\n", 0, m.start()) + 1:m.start()] + m.group(0).split("\n", 1)[0]
 
 
 def unnest(cmd, depth=3):
@@ -456,7 +489,7 @@ def unnest(cmd, depth=3):
     inner = [q[1:-1].replace('\\"', '"') if q[0] == '"' else q[1:-1]
              for q in (m.group(1) for m in NESTED.finditer(cmd)) if q]
     for m in HEREDOC.finditer(cmd):
-        if m.group(3) and SHELL_FED.search(cmd[cmd.rfind("\n", 0, m.start()) + 1:m.start()]):
+        if m.group(3) and SHELL_FED.search(heredoc_line(cmd, m)):
             inner.append(m.group(3))
     if not inner or depth == 0:
         return cmd
@@ -625,8 +658,10 @@ def check_rm(cmd):
     return None
 
 
+# a value may be quoted with spaces inside: `git -C "my dir" push` is still a push
+OPT_VALUE = r"(?:\"[^\"]*\"|'[^']*'|\S+)"
 GIT_GLOBAL_OPTS = re.compile(r"\bgit(?:\.exe)?\s+(?:(?:-c|--git-dir|--work-tree|--namespace|--exec-path|--config-env)"
-                             r"(?:\s+|=)\S+\s+|--[\w-]+(?:=\S+)?\s+|-p\s+)+", re.I)
+                             r"(?:\s+|=)" + OPT_VALUE + r"\s+|--[\w-]+(?:=" + OPT_VALUE + r")?\s+|-p\s+)+", re.I)
 WHOLE_TREE = {".", "./", "*", ":/", "/", ":"}
 
 
@@ -722,7 +757,7 @@ def decide(data, root, st):
         if why:
             return why
         if agent == "bv-blind":
-            why = check_blind(st, targets, cmd)
+            why = check_blind_shell(st, raw, data.get("cwd") or root) or check_blind(st, targets, cmd)
             if why:
                 return why
         if agent == "bv-executor":

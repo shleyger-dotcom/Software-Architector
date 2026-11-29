@@ -142,6 +142,9 @@ function redThenGreen(acts) {
   return out;
 }
 
+// the answer comes in a SubagentHandback call or a SubagentStop; an empty SubagentStop must not hide it (as in the panel)
+const agentLast = events => ([...events].reverse().find(e => (e.k === "agent-stop" || e.tool === "SubagentHandback") && e.last) || {}).last;
+
 function toAgents(files, tickets) {
   const spawns = {};
   for (const evs of Object.values(files)) for (const e of evs) if (e.spawned) spawns[e.spawned] = e;
@@ -157,7 +160,7 @@ function toAgents(files, tickets) {
     // shortcut: the ticket is found by its id in the spawn description ("Ticket 01: …", "T01 …"); record it on spawn if ids collide
     const ticket = desc ? (tickets.find(t => new RegExp(`\\bT?${t.id}\\b`, "i").test(desc)) || {}).id : undefined;
     return { id, type, title, events, acts, running: id !== "main" && !!start && !stop,
-             start: start ? start.t : (events[0] || {}).t, stop: stop && stop.t, last: stop && stop.last,
+             start: start ? start.t : (events[0] || {}).t, stop: stop && stop.t, last: agentLast(events),
              tokens: sp && sp.tokens, ms: sp && sp.ms, ticket, soft,
              hard: acts.filter(e => e.k === "tool" && e.ok === false).length - soft.size,
              denies: acts.filter(e => e.k === "deny").length };
