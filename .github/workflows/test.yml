@@ -16,11 +16,12 @@ jobs:
         python: ["3.9", "3.13"]
     runs-on: ${{ matrix.os }}
     steps:
-      # shortcut: actions are pinned to their major tag; pinning to a commit SHA needs a lookup of the current SHAs
-      - uses: actions/checkout@v7
+      # pinned to a release's commit: a moved tag cannot change what runs here. To update, look up the new release's
+      # commit (`gh api repos/<action>/commits/<tag> --jq .sha`) and change the SHA and its comment together
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ matrix.python }}
       - run: python -m compileall -q scripts tests
@@ -29,10 +30,10 @@ jobs:
     # the manifest, the hooks module's types and the panel tests; neither command needs a login
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
         with:
           node-version: 22
       - run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
