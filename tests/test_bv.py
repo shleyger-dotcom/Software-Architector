@@ -49,8 +49,14 @@ class Base(unittest.TestCase):
             os.environ[k] = "shleyger-dotcom"
         for k in ("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"):
             os.environ[k] = "shleyger@gmail.com"
+        # an empty template: the machine's init.templateDir (a pre-commit hook, say) stays out of the test repos
+        self.templates = tempfile.TemporaryDirectory()
+        self.env = mock.patch.dict(os.environ, {"GIT_TEMPLATE_DIR": self.templates.name})
+        self.env.start()
 
     def tearDown(self):
+        self.env.stop()
+        self.templates.cleanup()
         os.chdir(self.cwd)
         self.tmp.cleanup()
 
@@ -990,7 +996,7 @@ class AuditFollowUpTest(Base):
             bv.replace_retry("a", "b", "busy")
 
 
-class JournalTest(Base):
+class JournalWriteTest(Base):
     def test_parallel_hooks_never_mix_their_lines(self):
         self.init()
         st = self.state()
