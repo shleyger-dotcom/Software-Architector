@@ -1,5 +1,59 @@
 # Changelog
 
+## 4.1.0
+
+A full audit of the plugin found ways past its checks and checks in the way of honest work.
+This release closes them. Some plans and commands that passed before are now refused.
+
+### Changes that refuse what passed before
+
+- **bv-blind runs every shell command inside its clone.** Its shell starts in the working
+  folder, where `git log -p` and `cat src/…` read the run's records. Each command now starts
+  with `cd "<clone>"`; `..`, `cd -` and a `cd` out of the clone are refused.
+- **A plan is checked more strictly.** `Blocked by:` takes only ticket numbers (`01`, `T01`,
+  `F1`) or `—`. `Review:` is `no` or `yes — <reason>`. A ticket cannot list a `deferred` or
+  `dropped` requirement.
+- **`bv commit --also` takes only a dependency manifest or a lock file.** Before, `--also .`
+  committed the whole tree past the code audit.
+- **In review and acceptance every new ticket counts toward the repair round limit,** not
+  only `F` tickets.
+- **`bv stage <id> done` closes only the active stage, through the next stage's gate.** The
+  acceptance stage closes only with `bv finish`. `repair` and `retry` take only a ticket in
+  work or in review.
+- **No abbreviated flags.** `--use-real` ran as `--use-real-env` while the guard looked for
+  the whole flag.
+- **Outside the project, a run writes only to the temp folder and to Claude's project memory
+  and plans.** bv-adr and bv-memory write only their own files.
+
+### Fixes
+
+- **An empty stop of bv-reviewer is no review.** A reviewer cut by a limit or an error closed
+  a ticket and opened the acceptance stage.
+- **`bv audit` reads HEAD's files,** as its record says. An uncommitted edit could hide a
+  finding of the commit.
+- **Delivery needs a live end-to-end scenario.** Deferring every `S##` row dropped the e2e proof.
+- **Blind acceptance:** a verdict of the wrong shape is a plain error, not a crash; a stub with
+  an unknown verdict fails; the matched count is never negative.
+- **The guard sees more of a command:** `git -C "my dir" push`, a heredoc piped into a shell,
+  `Python` in any letter case, shell comments with apostrophes, downloads, archives, `pathlib`,
+  child processes and .NET file calls. A text inside a lone `bv` call or an `echo` is no longer
+  taken for a command.
+- **A crash of the hook denies a write** instead of letting it run. Subagents start no skill
+  and no agent. `.env*` globs are refused, `.env.sample` and `.env.template` are not env files.
+- **`bv ticket <id> reset` drops everything of the old attempt.** `bv reopen` starts a clean
+  round: the manifest stage's time, the audit and the guard flag.
+- **Contracts read `R01: done`, `R01 - done` and `->`.** Test counts read `node --test` and
+  count one summary line once.
+- **Check commands keep the proxy, CA and display variables** a corporate network or a
+  browser e2e test needs.
+- **The code audit reads a call's arguments over the next lines, manifests in subfolders,**
+  and names lock files it has no scanner for as "not checked".
+- **The web dashboard shows the result from SubagentHandback,** as the panel does. Panel and
+  dashboard file an agent under its ticket as the guard does, show `guard=off` and the audit.
+  The dashboard keeps one cookie per port and does not repaint over a text selection.
+- **`bv.cmd` checks for Python 3.9+** and skips a Microsoft Store stub. `bv doctor` reads
+  `hooks.json` and checks bash.
+
 ## 4.0.2
 
 ### Fixes
