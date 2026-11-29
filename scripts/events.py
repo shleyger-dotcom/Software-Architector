@@ -4,14 +4,18 @@
 share a file); .software-architector/live/<run>/out/<tool_use_id>.txt — the full input and output of one tool call.
 Written by hooks only, never committed (live/.gitignore), secrets masked before anything touches the disk.
 """
+import contextlib
 import datetime as dt
 import json
+import os
 import re
+import time
 from pathlib import Path
 
 import guard
 
 OUT_CAP = 1_000_000  # characters kept per call: the pane reads a file of at most 4 MiB
+MASK_MARGIN = 8192  # longer than any secret the patterns know (a private key block included)
 SUMMARY_CAP = 200
 AGENT_ID = re.compile(r"[^A-Za-z0-9_.-]")
 HANDBACK = "SubagentHandback"  # Claude Code 2.1.332: the tool a subagent ends with; its `message` is the final answer
@@ -70,15 +74,50 @@ def append(root, st, agent, event):
     ensure_live(root)
     d = live_dir(root, st)
     (d / "agents").mkdir(parents=True, exist_ok=True)
-    # shortcut: one short append per event, not locked — fine for one writer per agent file; lock if that changes
-    with open(d / "agents" / f"{agent}.jsonl", "a", encoding="utf-8") as f:
-        f.write(json.dumps({"t": now(), **event}, ensure_ascii=False) + "\n")
+    line = (json.dumps({"t": now(), **event}, ensure_ascii=False) + "\n").encode("utf-8")
+    # locked: the main thread's parallel tool calls run their hooks at once, all into main.jsonl
+    with open(d / "agents" / f"{agent}.jsonl", "ab") as f:
+        with file_lock(f):
+            f.write(line)
+
+
+@contextlib.contextmanager
+def file_lock(f):
+    """An exclusive lock on an open file, released on exit; the writes of an append-mode file still go to its end."""
+    if os.name == "nt":
+        import msvcrt
+        f.seek(0)
+        for _ in range(100):  # LK_NBLCK and a short wait: a hook has a budget of seconds
+            try:
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                time.sleep(0.02)
+        else:
+            raise OSError("journal file is locked for over 2 seconds")
+        try:
+            yield
+        finally:
+            f.flush()
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            f.flush()
+            fcntl.flock(f, fcntl.LOCK_UN)
 
 
 def write_out(root, st, call_id, ti, output):
-    text = guard.mask_secrets(f"── input ──\n{text_of(ti)}\n\n── output ──\n{text_of(output)}")
-    if len(text) > OUT_CAP:
-        text = text[:OUT_CAP] + f"\n\n… truncated: {len(text) - OUT_CAP} more characters"
+    raw = f"── input ──\n{text_of(ti)}\n\n── output ──\n{text_of(output)}"
+    # cut before masking, so a huge output never runs every pattern over megabytes inside the hook's budget; the margin
+    # masks whole any secret that crosses OUT_CAP, then the second cut drops what is left of it
+    text = guard.mask_secrets(raw[:OUT_CAP + MASK_MARGIN])[:OUT_CAP]
+    if len(raw) > OUT_CAP:
+        text += f"\n\n… truncated: {len(raw) - OUT_CAP} more characters"
     d = live_dir(root, st) / "out"
     d.mkdir(parents=True, exist_ok=True)
     name = AGENT_ID.sub("_", call_id) + ".txt"

@@ -16,5 +16,8 @@
     "subagents",
     "spec-driven"
   ],
-  "types": "./types/index.d.ts"
+  "types": "./types/index.d.ts",
+  "network": {
+    "hosts": ["localhost", "127.0.0.1", "registry.npmjs.org", "pypi.org", "github.com"]
+  }
 }

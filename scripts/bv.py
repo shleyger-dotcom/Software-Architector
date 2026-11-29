@@ -33,6 +33,9 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+if sys.version_info < (3, 9):  # `py -3` may pick an old Python: say so instead of a traceback later
+    sys.exit("bv: Python 3.9+ is required, this is " + sys.version.split()[0])
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import audit  # noqa: E402
 import events  # noqa: E402
@@ -49,7 +52,7 @@ DEPTHS = ("strict", "normal", "deep")
 REQ_STATUSES = ("open", "in-spec", "in-ticket", "done", "placeholder", "deferred", "dropped")
 ROW_ID = re.compile(r"^[RGASD]\d{2,}(?:i|\.\d+)?$")
 REQ_REF = re.compile(r"\b[RGASD]\d{2,}(?:i|\.\d+)?\b")
-REQ_REPORT = re.compile(r"^\s*([RGASD]\d{2,}(?:i|\.\d+)?)\s+(done|placeholder)\b", re.I)
+REQ_REPORT = re.compile(r"^\s*([RGASD]\d{2,}(?:i|\.\d+)?)(?:\s*[:—–-]\s*|\s+)(done|placeholder)\b", re.I)
 UNDELIVERED = ("open", "in-spec", "in-ticket")
 LISTS = ("assumptions", "placeholders", "emptyEnv", "concerns", "additions", "report")
 SETTABLE = ("title", "mode", "depth", "tier", "setupCmd", "checkCmd", "e2eCmd", "testsPattern", "checkTimeout",
@@ -66,15 +69,21 @@ TEST_COUNTS = [re.compile(p, re.M) for p in (
     r"\b(\d+) passed(?:, [^\n]*?)? in [\d.]+ ?s",  # pytest
     r"^\s*Tests:\s+(?:\d+ \w+, )*(\d+) passed",  # jest
     r"^\s*Tests\s+(?:\d+ \w+ \| )*(\d+) passed",  # vitest
-    r"\b(\d+) passing\b",  # mocha
+    r"^\s*(\d+) passing\b",  # mocha
     r"^test result: ok\. (\d+) passed",  # cargo
+    r"^(?:#|ℹ) pass (\d+)$",  # node --test (tap / spec reporter)
 )]
 # the environment of setupCmd/checkCmd/e2eCmd: an allowlist, so a session's API keys never reach a project command
 ENV_KEEP = {"PATH", "HOME", "USERPROFILE", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "SHELL", "USER",
             "USERNAME", "LOGNAME", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "SYSTEMDRIVE", "HOMEDRIVE", "HOMEPATH",
             "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "COMMONPROGRAMFILES",
             "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "JAVA_HOME",
-            "GOPATH", "GOROOT", "CARGO_HOME", "RUSTUP_HOME", "VIRTUAL_ENV", "NVM_DIR"}
+            "GOPATH", "GOROOT", "CARGO_HOME", "RUSTUP_HOME", "VIRTUAL_ENV", "NVM_DIR",
+            # a corporate proxy and its CA, a display for browser e2e, toolchain homes: without them a check fails
+            "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XDG_DATA_HOME",
+            "PLAYWRIGHT_BROWSERS_PATH", "PNPM_HOME", "BUN_INSTALL", "DENO_INSTALL", "DOTNET_ROOT", "PROGRAMW6432",
+            "COMMONPROGRAMFILES(X86)", "COMMONPROGRAMW6432"}
 NO_TESTS = re.compile(r"\bno tests? (?:found|ran)\b", re.I)
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 SCHEMA = 3
@@ -154,13 +163,18 @@ def save(root, st):
     tmp = p.with_suffix(".tmp")
     tmp.write_text(json.dumps(st, ensure_ascii=False, indent=2), "utf-8")
     # On Windows a reader (dashboard, a hook) blocks the replace for a moment; a crash here would lose a commit's bookkeeping.
+    replace_retry(tmp, p, "state.json is held by another process for over 5 seconds: write failed, repeat the command")
+
+
+def replace_retry(src, dst, why):
+    """os.replace that waits out a reader holding a file of it for a moment (Windows)."""
     for attempt in range(100):
         try:
-            os.replace(tmp, p)
+            os.replace(src, dst)
             return
         except PermissionError:
             time.sleep(0.05)
-    raise Fail("state.json is held by another process for over 5 seconds: write failed, repeat the command")
+    raise Fail(why)
 
 
 def lock_path(root, name="state"):
@@ -404,7 +418,10 @@ def parse_ticket(path):
         if key == "requirements":
             t[key] = REQ_REF.findall(val)
         elif key == "blockedBy":
-            t[key] = [norm_tid(x) for x in re.findall(r"\b(?:[Ff]\d+|\d+)\b", val)]
+            # only ticket numbers: a word in it (`after step 1`) would add or hide a dependency silently
+            if re.sub(r"(?<![\w.])[Tt]?(?:[Ff]\d+|\d+)\b|\b(?:none|нет)\b|[—–,;\s-]", "", val, flags=re.I):
+                raise Fail(f"{path.name}: Blocked by: only ticket numbers (01, 02 or T01, F1) or —, got '{val}'")
+            t[key] = [norm_tid(x) for x in re.findall(r"(?<![\w.])[Tt]?([Ff]\d+|\d+)\b", val)]
         elif key == "zone":
             t[key] = [z.strip() for z in re.findall(r"`([^`]+)`", val) if z.strip()]
         elif key == "wave":
@@ -450,6 +467,7 @@ def covers(ticket, rid):
 
 def check_plan(rows, tickets):
     bad, ids, by = [], {r["id"] for r in rows}, {t["id"]: t for t in tickets}
+    gone = {r["id"]: r["status"] for r in rows if r["status"] in ("deferred", "dropped")}
     files = {}
     for t in tickets:  # `01-a.md` and `1-b.md` are both ticket 01: one would silently replace the other
         files.setdefault(t["id"], []).append(t.get("file", "?"))
@@ -465,6 +483,10 @@ def check_plan(rows, tickets):
         if not t["requirements"]:
             bad.append(f"{n}: no requirements")
         bad += [f"{n}: {r} is not in the manifest" for r in t["requirements"] if r not in ids]
+        bad += [f"{n}: {r} is {gone[r]}: a ticket builds only live requirements" for r in t["requirements"] if r in gone]
+        if not re.fullmatch(r"(?i)(?:no|нет|(?:yes|да)\s*[—–-]\s*\S.*)", t.get("review") or ""):
+            bad.append(f"{n}: Review: `no` or `yes — <reason>` (`yes — foundation` holds its dependants until the review), "
+                       f"got '{t.get('review') or ''}'")
         if not t["zone"]:
             bad.append(f"{n}: no zone")
         bad += [f"{n}: zone `{z}`: {zone_problem(z)}" for z in t["zone"] if zone_problem(z)]
@@ -665,10 +687,14 @@ def killed_with_bv(p):
 def measured_tests(text, pattern=None):
     """Passed tests from the summaries of common runners (and `testsPattern`, group 1); None when nothing is recognized."""
     text = ANSI.sub("", text)
-    rxs = TEST_COUNTS + ([re.compile(pattern, re.M)] if pattern else [])
-    found = [int(n if isinstance(n, str) else n[0]) for rx in rxs for n in rx.findall(text)]
+    rxs = ([re.compile(pattern, re.M)] if pattern else []) + TEST_COUNTS
+    found = {}  # one count per output line: `testsPattern` and a built-in pattern on the same summary count once
+    for rx in rxs:
+        for m in rx.finditer(text):
+            if m.group(1):
+                found.setdefault(text.rfind("\n", 0, m.start()), int(m.group(1)))
     if found:
-        return sum(found)
+        return sum(found.values())
     return 0 if NO_TESTS.search(text) else None
 
 
@@ -782,10 +808,10 @@ def accepted_findings(st):
     return {**(st.get("auditAccepted") or {}), **((st.get("audit") or {}).get("accepted") or {})}
 
 
-def ticket_audit(root, st, t):
-    """The code audit behind a ticket's commit, like the check: the mechanical scan of the files this ticket changed.
-    Returns (record, blocking findings)."""
-    z = t["zone"]
+def ticket_audit(root, st, t, also=()):
+    """The code audit behind a ticket's commit, like the check: the mechanical scan of every file the commit stages
+    (the zone, .env.example and `--also`). Returns (record, blocking findings)."""
+    z = t["zone"] + [".env.example", *also]
     changed = sorted({f for f in git(root, "diff", "--name-only", "-z", "HEAD", "--", *z, check=False).split("\0")
                       + git(root, "ls-files", "-z", "--others", "--exclude-standard", "--", *z, check=False).split("\0")
                       if f and guard.in_zone(f, z)})
@@ -856,14 +882,15 @@ def remove_clone(tmp):
         print(f"! temporary clone not removed (busy?): {Path(tmp).as_posix()}")
 
 
-def snapshot(root, dest):
-    """HEAD's files without the run's records and without git history: `git log -p` in the blind clone leaks nothing."""
+def snapshot(root, dest, records=False):
+    """HEAD's files without the run's records (unless `records`) and without git history: `git log -p` in the blind
+    clone leaks nothing."""
     data = subprocess.run(["git", "archive", "--format=tar", "HEAD"], cwd=root, capture_output=True)
     if data.returncode:
         raise Fail(f"git archive HEAD: {data.stderr.decode('utf-8', 'replace').strip()}")
     with tarfile.open(fileobj=io.BytesIO(data.stdout)) as tar:
         safe = [m for m in tar.getmembers() if (m.isfile() or m.isdir()) and not m.name.startswith("/")
-                and ".." not in m.name.split("/") and m.name.split("/")[0].lower() != ".software-architector"]
+                and ".." not in m.name.split("/") and (records or m.name.split("/")[0].lower() != ".software-architector")]
         tar.extractall(dest, members=safe, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
 
 
@@ -954,14 +981,20 @@ def cmd_audit(root):
     vulnerable dependencies in the whole tree. audit.md is bv-reviewer's input; blocker/high findings stop `bv finish`."""
     st = load(root)
     head, base = git(root, "rev-parse", "HEAD"), st.get("baseCommit")
-    files = [f for f in git(root, "ls-files", "-z").split("\0") if f]
+    files = [f for f in git(root, "ls-tree", "-r", "-z", "--name-only", "HEAD").split("\0") if f]
     changed = set(git(root, "diff", "--name-only", "-z", base, "HEAD").split("\0")) if base else set(files)
     commands = [st[k] for k in ("setupCmd", "checkCmd", "e2eCmd") if st.get(k)]
-    # the scanners may take minutes and need no state: outside the lock, like `bv verify`
-    findings = audit.scan(root, files, [f for f in files if f in changed], commands)
-    tools, cves = audit.run_tools(root, files, check_env(os.environ))
+    # the record says HEAD, so HEAD's files are read: an uncommitted edit can neither hide nor add a finding.
+    # The scanners may take minutes and need no state: outside the lock, like `bv verify`
+    tmp = Path(tempfile.mkdtemp(prefix="sa-audit-"))
+    try:
+        src = tmp / "project"
+        snapshot(root, src, records=True)  # the records too: a secret committed there is a finding as well
+        findings = audit.scan(src, files, [f for f in files if f in changed], commands)
+        tools, cves = audit.run_tools(src, files, check_env(os.environ))
+    finally:
+        remove_clone(tmp)
     findings = audit.ordered(findings + cves)
-    # shortcut: files are read from the working tree, not from HEAD; an uncommitted edit is warned about, not audited apart
     dirty = git(root, "status", "--porcelain", "--untracked-files=no", "--", ".", ":(exclude).software-architector",
                 check=False)
     with locked(root):
@@ -978,7 +1011,7 @@ def cmd_audit(root):
     out += [f"! {f['id']} {f['sev']} {f['rule']} {f['file']}" + (f":{f['line']}" if f["line"] else "") + f" — {f['msg']}"
             for f in findings if f["sev"] in audit.BLOCKING and f["id"] not in au["accepted"]]
     if dirty:
-        out.append(f"! not committed, the audit read these files as they are now:\n{dirty}")
+        out.append(f"! not committed, so not audited (the audit reads HEAD {head[:7]}):\n{dirty}")
     print("\n".join(out))
 
 
@@ -1071,6 +1104,8 @@ def delivery_problems(root, st):
     if last and not agent_finished_since(root, st, "bv-reviewer", last):
         bad.append("code changed after the last code review: run bv-reviewer (repair mode) on the new commit")
     bad += vanished(st, rows)
+    if rows and not scenarios(rows):  # G1 asked for one; deferring every S## later must not drop the e2e proof
+        bad.append("no end-to-end scenario is left: every S## row is deferred or dropped, so nothing proves the main path")
     for r in live(rows):
         holders = [t for t in tickets if covers(t, r["id"])]
         if r["status"] in UNDELIVERED:
@@ -1156,6 +1191,9 @@ class Server(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"
     daemon_threads = True
 
+    def handle_error(self, request, client_address):
+        pass  # a browser that closed the tab mid-answer: the default prints a traceback, which reaches Claude
+
 
 def make_handler(root, key):
     page = Path(__file__).resolve().parent / "dashboard.html"
@@ -1164,8 +1202,13 @@ def make_handler(root, key):
         def authorized(self):
             """The run's key: in the address bv printed (`?k=`), then in a cookie the page set; /health is open."""
             given = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("k", [""])[0]
-            cookie = re.search(r"(?:^|;\s*)sa_key=([\w-]+)", self.headers.get("Cookie", ""))
+            cookie = re.search(rf"(?:^|;\s*){self.cookie_name()}=([\w-]+)", self.headers.get("Cookie", ""))
             return any(hmac.compare_digest(c, key) for c in (given, cookie.group(1) if cookie else "") if c)
+
+        def cookie_name(self):
+            # cookies are shared by every port of localhost: one name per port, or a second project's dashboard
+            # overwrites the key of the first one's open tab
+            return f"sa_key_{self.server.server_address[1]}"
 
         def do_GET(self):
             # DNS rebinding: a page of another site reaches this port under its own name and would read the journal
@@ -1182,10 +1225,15 @@ def make_handler(root, key):
                 body, ctype = b"stopping", "text/plain"
             elif path == "/":
                 body, ctype = page.read_bytes(), "text/html; charset=utf-8"
-                cookie = f"sa_key={key}; HttpOnly; SameSite=Strict; Path=/"
+                cookie = f"{self.cookie_name()}={key}; HttpOnly; SameSite=Strict; Path=/"
             elif path == "/state.json":
                 p = state_path(find_root(root))
-                body, ctype = (p.read_bytes() if p.exists() else b"null"), "application/json; charset=utf-8"
+                try:
+                    body = p.read_bytes() if p.exists() else b"null"
+                except OSError:  # bv is replacing it this moment (Windows): the page asks again on its next tick
+                    self.send_error(503)
+                    return
+                ctype = "application/json; charset=utf-8"
             elif path == "/health":
                 body, ctype = json.dumps({"root": str(root)}).encode(), "application/json"
             elif path == "/agents.json" or path.startswith("/out/"):
@@ -1340,7 +1388,8 @@ def cmd_stage(root, st, a):
             raise Fail(f"stage {a.id} cannot start before {', '.join(jumped)}: start {jumped[0]} first "
                        f"(only these can be skipped: {', '.join(SKIPPABLE_STAGES)})")
         for i, s in enumerate(st["stages"]):
-            if s["status"] == "active" and s["id"] != a.id and i > idx:  # a step back: the later stage reached nothing
+            # a step back: every later stage, done or active, has to be passed again on what the earlier one changes
+            if s["status"] in ("active", "done") and s["id"] != a.id and i > idx:
                 s.update(status="pending", startedAt=None, finishedAt=None)
             elif s["status"] == "active" and s["id"] != a.id:
                 s["status"], s["finishedAt"] = "done", now()
@@ -1351,6 +1400,12 @@ def cmd_stage(root, st, a):
             stage.update(startedAt=now(), finishedAt=None, head=head_or_empty(root))
         stage.update(status="active", note=a.note or stage["note"])
     else:
+        if a.action == "done":  # done = ready for the next stage: its entry gate decides, and the receipt is honest
+            if stage["status"] != "active":
+                raise Fail(f"stage {a.id} is {stage['status']}: only the active stage can be done")
+            if a.id == "final":
+                raise Fail("the acceptance stage closes with `bv finish`, which checks everything the delivery needs")
+            check_stage_gate(root, st, STAGE_IDS[STAGE_IDS.index(a.id) + 1])
         stage.update(status={"done": "done", "skip": "skipped", "fail": "failed"}[a.action],
                      finishedAt=now(), note=a.note or stage["note"])
         closed.append(stage)
@@ -1517,6 +1572,9 @@ def cmd_ticket(root, st, a):
             if clash:
                 raise Fail(f"ticket {t['id']}: zone overlaps with in-flight tickets: {', '.join(clash)}")
             t.update(status="in-progress", startedAt=now(), contract=None)
+        elif a.action in ("repair", "retry") and t["status"] not in ("in-progress", "repair", "review"):
+            raise Fail(f"ticket {t['id']} is {t['status']}: {a.action} is for a ticket in work or in review "
+                       f"(a done one is changed by a new ticket, a failed one stays failed)")
         elif a.action == "repair":
             if t["repairs"] >= MAX_REPAIRS:
                 raise Fail(f"ticket {t['id']}: repair limit ({MAX_REPAIRS}) used up — `bv ticket {t['id']} retry` or `fail`")
@@ -1704,7 +1762,7 @@ def parse_contract(text):
         bad.append(f"STATUS '{status}': allowed {' | '.join(CONTRACT_STATUSES)}")
     tests = None
     if status.startswith("DONE"):
-        m = re.search(r"→\s*(\d+)\s*/\s*(\d+)", fields.get("TESTS", ""))
+        m = re.search(r"(?:→|->|=>)\s*(\d+)\s*/\s*(\d+)", fields.get("TESTS", ""))
         if not m:
             bad.append("TESTS: no '<command> → <passed>/<failed>'")
         else:
@@ -1765,15 +1823,25 @@ def cmd_handoff(root, st, a):
 
 def cmd_doctor(root):
     st = try_load(root)
-    hooks = PLUGIN_ROOT / "hooks" / "hooks.json"
-    htext = hooks.read_text("utf-8") if hooks.exists() else ""
-    checks = [("git in PATH", shutil.which("git") is not None), ("bin/bv", (PLUGIN_ROOT / "bin" / "bv").exists())]
+    try:  # the commands of the registered hooks, as Claude Code reads hooks.json, not a text search in it
+        hooks = json.loads((PLUGIN_ROOT / "hooks" / "hooks.json").read_text("utf-8")).get("hooks") or {}
+        commands = [h.get("command", "") for groups in hooks.values() for g in groups for h in g.get("hooks", [])]
+    except (OSError, ValueError, AttributeError, TypeError):
+        commands = []
+    launcher = PLUGIN_ROOT / "bin" / "bv"
+    checks = [("git in PATH", shutil.which("git") is not None),
+              ("bin/bv" + (" (executable)" if os.name != "nt" else ""),
+               launcher.exists() and (os.name == "nt" or os.access(launcher, os.X_OK)))]
+    if os.name == "nt":
+        checks.append(("bin/bv.cmd", launcher.with_suffix(".cmd").exists()))
+    if shutil.which("git"):  # bv commit and bv verify run the check commands in bash
+        checks.append(("bash for the check commands (Git Bash on Windows)", shell_argv(root, "true") is not None))
     if st is None and state_path(root).exists():
         try:
             load(root)
         except Fail as e:
             checks.append((str(e), False))
-    checks += [(f"hook {e} registered", f"hook {e}\"" in htext) for e in HOOK_EVENTS]
+    checks += [(f"hook {e} registered", any(re.search(rf"\bhook {e}$", c.strip()) for c in commands)) for e in HOOK_EVENTS]
     if st and not st.get("finishedAt") and st.get("guard") != "off":
         # registered is not firing: in a wrong folder or a broken install the guard would be silently off
         checks.append(("hooks fire: the run journal is not empty", any(events.read_agents(root, st).values())))
@@ -1813,9 +1881,14 @@ def cmd_gate(root, st, a):
         if not g5.get("ok") or g5.get("head") != head:
             raise Fail("G5 not passed on the current commit: run `bv verify` first, then blind acceptance")
         data = agent_json(root, st, "bv-blind", g5["at"])
+        reqs = data.get("requirements") or []
+        if not (isinstance(data.get("run") or {}, dict) and isinstance(data.get("outcome") or {}, dict)
+                and isinstance(reqs, list) and all(isinstance(v, dict) for v in reqs)):
+            raise Fail("the result of bv-blind in the journal has the wrong shape (run and outcome are objects, "
+                       "requirements a list of objects): ask it to return only the JSON block of its prompt and wait")
         rows = {r["id"]: r for r in live(read_manifest(manifest_path(root, st)))}
-        verdicts = {v.get("id"): v for v in data.get("requirements", [])}
-        run, outcome, mism = data.get("run") or {}, data.get("outcome") or {}, []
+        verdicts = {v.get("id"): v for v in reqs}
+        run, outcome, mism, off = data.get("run") or {}, data.get("outcome") or {}, [], set()
         if run.get("ok") is not True:
             mism.append("the project did not start from a clean clone")
         if not run.get("commands"):
@@ -1824,22 +1897,27 @@ def cmd_gate(root, st, a):
             mism.append(f"the user's task is not solved: {outcome.get('why') or 'no outcome verdict'}")
         for rid, r in rows.items():
             v = verdicts.get(rid)
+            n = len(mism)
             if r["status"] in UNDELIVERED:
                 mism.append(f"{rid}: not delivered (status {r['status']})")
             elif r["status"] in ("done", "placeholder") and not v:
                 mism.append(f"{rid}: blind acceptance did not check it")
             elif r["status"] == "done" and v and v.get("verdict") != "implemented":
                 mism.append(f"{rid}: done in the manifest, blind acceptance says {v.get('verdict')}")
-            elif r["status"] == "placeholder" and v and v.get("verdict") == "no":
-                mism.append(f"{rid}: the stub is not visible, blind acceptance says no")
+            elif r["status"] == "placeholder" and v and v.get("verdict") not in ("implemented", "partial"):
+                mism.append(f"{rid}: the stub is not visible, blind acceptance says {v.get('verdict')}")
+            if len(mism) > n and v:
+                off.add(rid)
         # a brief line the manifest has no ID for: the blind check quotes it as its id, and it is not lost
         known = {r["id"] for r in read_manifest(manifest_path(root, st))}
         unmapped = [v for v in verdicts.values() if v.get("id") not in known]
+        bad_lines = [v for v in unmapped if v.get("verdict") != "implemented"]
         mism += [f"brief line without an ID in the manifest '{v.get('id')}': {v.get('verdict')} — add a G## row and fix"
-                 for v in unmapped if v.get("verdict") != "implemented"]
+                 for v in bad_lines]
+        off |= {v.get("id") for v in bad_lines}
         checked = len(verdicts)
         st["gates"]["G4"] = {"ok": not mism, "at": now(), "head": head, "checked": checked,
-                             "matched": checked - sum(1 for m in mism if m[:1] in "RGAS"), "mismatches": mism,
+                             "matched": checked - len(off), "mismatches": mism,
                              "run": run, "outcome": outcome, "unmapped": unmapped}
         msg = f"G4 {'✓' if not mism else '✗'}: checked {checked}, mismatches {len(mism)}"
         for m in mism:
@@ -1976,7 +2054,12 @@ def cmd_finish(root, st, a):
                 last_stage.append(close_stage(root, st, s))
     old = run_dir(root, st)
     st["dir"] = st["dir"].removesuffix("--wip")
-    os.replace(old, run_dir(root, st))
+    busy = "a file of the run folder is open in another program for over 5 seconds: close it and repeat the command"
+    try:
+        replace_retry(old, run_dir(root, st), busy)
+    except Fail:
+        save(root, before)  # receipts of the closed stages were written to the copy in memory only
+        raise
     drop_blind_clone(st)
     st.update(finishedAt=now(), result=a.result, accepted=accepted, problems=problems, unproven=unproven)
     log(st, "finish", result=a.result, accepted=accepted)
@@ -1985,7 +2068,7 @@ def cmd_finish(root, st, a):
         h = commit_paths(root, memory_paths(st, FINAL_PATHS), FINAL_SUBJECT if accepted else NOT_ACCEPTED_SUBJECT,
                          [f"Software-Architector-Run: {run_name(st)}"])
     except Fail:  # no landing commit, no landing: the run stays open and the command can be repeated
-        os.replace(run_dir(root, st), old)
+        replace_retry(run_dir(root, st), old, busy)
         save(root, before)
         raise
     if accepted:
@@ -2006,11 +2089,14 @@ def cmd_reopen(root, st):
         raise Fail("the run is not finished anyway")
     old = run_dir(root, st)
     st["dir"] += "--wip"
-    os.replace(old, run_dir(root, st))
-    st.update(finishedAt=None, result=None, accepted=None, problems=[], unproven=[])
+    replace_retry(old, run_dir(root, st),
+                  "a file of the run folder is open in another program for over 5 seconds: close it and repeat the command")
+    st.update(finishedAt=None, result=None, accepted=None, problems=[], unproven=[], audit=None, guardWasOff=False)
+    head = head_or_empty(root)
     for s in st["stages"]:
-        if s["id"] != "preflight":
-            s.update(status="active" if s["id"] == "manifest" else "pending", startedAt=None, finishedAt=None)
+        if s["id"] != "preflight":  # the manifest round starts now: its receipt counts only what this round does
+            s.update(status="active" if s["id"] == "manifest" else "pending", note="", finishedAt=None,
+                     startedAt=now() if s["id"] == "manifest" else None, head=head if s["id"] == "manifest" else None)
     st["gates"] = {g: None for g in GATES}
     st["fixRounds"], st["extraRounds"] = {}, {}
     log(st, "reopen")
@@ -2054,8 +2140,9 @@ def status_text(root, st, with_url=True):
 # ---------- entry ----------
 
 def build_parser():
-    p = argparse.ArgumentParser(prog="bv", description="Software-Architector: run bookkeeping")
-    sub = p.add_subparsers(dest="cmd")
+    # no abbreviations: `--use-real` would run as `--use-real-env` while the guard looks for the whole flag
+    p = argparse.ArgumentParser(prog="bv", description="Software-Architector: run bookkeeping", allow_abbrev=False)
+    sub = p.add_subparsers(dest="cmd", parser_class=lambda **kw: argparse.ArgumentParser(allow_abbrev=False, **kw))
     i = sub.add_parser("init")
     i.add_argument("--slug", required=True)
     i.add_argument("--title")
@@ -2175,7 +2262,7 @@ def main(argv=None):
             except Fail as e:
                 red = e
             fresh = load(root)
-            a.audit, blocking = ticket_audit(root, fresh, find_ticket(fresh, a.target))
+            a.audit, blocking = ticket_audit(root, fresh, find_ticket(fresh, a.target), a.also or [])
             if red or blocking:
                 if blocking:  # the ids must outlive the refusal, so `bv audit --accept <id>` can find them
                     with locked(root):
@@ -2186,6 +2273,9 @@ def main(argv=None):
                 if blocking:
                     parts.append(audit_refusal(norm_tid(a.target), blocking))
                 raise Fail("\n\n".join(parts))
+            # the commit under the same check lock: another ticket's commit cannot slip between this audit and it
+            with locked(root):
+                return _state_cmd(root, a)
     with locked(root):
         return _state_cmd(root, a)
 

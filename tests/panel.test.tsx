@@ -1,5 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
+import { ticketOf } from '../hooks/register'
+
 // A run in its last stage: ticket 01 built (a red test turned green, one real failure), blind acceptance running,
 // the orchestrator asking the person a question.
 const B = '/p/.software-architector'
@@ -169,4 +171,12 @@ test('the band above the prompt says the run waits and what fails', async ($, on
   }
   expect(runs.map(r => r.at(-1))).toEqual(['web', 'web'])
   expect(toasts).toEqual(['Web dashboard: http://localhost:8702', 'Web dashboard: http://localhost:8702'])
+})
+
+test('an agent is filed under its ticket as the guard reads the description', () => {
+  const tickets = [{ id: '01', title: 'a', status: 'done' }, { id: '02', title: 'b', status: 'done' }]
+  expect(ticketOf('Ticket 1: login', tickets)).toBe('01')
+  expect(ticketOf('Ticket 02: depends on T01', tickets)).toBe('02')
+  expect(ticketOf('Review of task #2', tickets)).toBe('02')
+  expect(ticketOf('Blind acceptance', tickets)).toBe(undefined)
 })

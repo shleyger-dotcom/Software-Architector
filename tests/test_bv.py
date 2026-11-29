@@ -904,8 +904,154 @@ class FixRoundTest(Base):
                          ("pending", [], None, None, "", None))
 
 
+class AuditFollowUpTest(Base):
+    """bv gaps of the plugin audit: a plan, a contract, a stage or a count that could say more than happened."""
+
+    def ticket(self, deps):
+        self.write_ticket("03", deps=deps)
+        return bv.parse_ticket(self.rdir() / "tickets" / "03-t.md")
+
+    def test_blocked_by_takes_only_ticket_numbers(self):
+        self.init()
+        for deps, want in (("T01, T02", ["01", "02"]), ("01, F1", ["01", "F1"]), ("—", []), ("none", []), ("2", ["02"])):
+            self.assertEqual(self.ticket(deps)["blockedBy"], want, deps)
+        for deps in ("— (after step 1)", "01 once the API exists"):
+            with self.assertRaises(bv.Fail, msg=deps):
+                self.ticket(deps)
+
+    def test_a_plan_builds_only_live_rows_and_names_its_review(self):
+        self.init()
+        self.write_manifest()
+        rows = bv.read_manifest(self.rdir() / "manifest.md")
+        t = {"id": "01", "requirements": ["R01", "R03"], "zone": ["src/"], "wave": 1, "blockedBy": [], "file": "01-t.md"}
+        bad = " ".join(bv.check_plan(rows, [{**t, "review": "maybe"}]))
+        self.assertIn("R03 is dropped", bad)
+        self.assertIn("Review:", bad)
+        for review in ("no", "yes — foundation", "yes - money", "да — деньги"):
+            self.assertNotIn("Review:", " ".join(bv.check_plan(rows, [{**t, "review": review}])), review)
+
+    def test_a_contract_reads_common_separators(self):
+        self.assertEqual(bv.reported_requirements("R01: done | R01.1 - placeholder — no key | R02 — done; S01 done"),
+                         {"R01": "done", "R01.1": "placeholder", "R02": "done", "S01": "done"})
+        text = CONTRACT.format(status="DONE", tests="3/0", reqs="R01 done").replace("→", "->")
+        self.assertEqual(bv.parse_contract(text)[1], {"passed": 3, "failed": 0})
+
+    def test_a_count_is_a_runner_summary_counted_once(self):
+        self.assertIsNone(bv.measured_tests("we keep 3 passing scenarios in production"))
+        self.assertEqual(bv.measured_tests("  5 passing (20ms)\n"), 5)
+        self.assertEqual(bv.measured_tests("# tests 7\n# pass 7\n# fail 0\n"), 7)
+        self.assertEqual(bv.measured_tests("Ran 4 tests in 0.1s\n", r"^Ran (\d+) tests"), 4)
+        self.assertEqual(bv.measured_tests("Ran 4 tests in 0.1s\n1 scenario passed\n", r"^(\d+) scenario"), 5)
+
+    def test_a_check_keeps_the_proxy_and_the_display_but_no_key(self):
+        env = bv.check_env({"HTTPS_PROXY": "http://proxy:8080", "no_proxy": "localhost", "DISPLAY": ":0",
+                            "NODE_EXTRA_CA_CERTS": "/ca.pem", "ANTHROPIC_API_KEY": "k", "GITHUB_TOKEN": "t"})
+        self.assertEqual(set(env) - {"CI", "NO_COLOR", "PYTHONIOENCODING"},
+                         {"HTTPS_PROXY", "no_proxy", "DISPLAY", "NODE_EXTRA_CA_CERTS"})
+
+    def test_an_abbreviated_flag_is_refused(self):
+        for argv in (["verify", "--use-real"], ["tickets", "--extra"], ["commit", "01", "--tests", "1/0", "--fewer", "x"]):
+            with self.assertRaises(SystemExit, msg=argv), contextlib.redirect_stderr(io.StringIO()):
+                bv.main(argv)
+
+    def test_a_step_back_reopens_every_later_stage_and_done_needs_the_next_gate(self):
+        self.to_build()
+        self.assertIn("only the active stage", self.fails("stage", "plan", "done"))
+        self.assertIn("tickets not closed", self.fails("stage", "build", "done"))
+        self.bv("stage", "spec", "start")
+        status = {s["id"]: s["status"] for s in self.state()["stages"]}
+        self.assertEqual((status["spec"], status["plan"], status["build"]), ("active", "pending", "pending"))
+        p = self.root / ".software-architector" / "state.json"
+        st = self.state()
+        for s in st["stages"]:
+            s["status"] = "active" if s["id"] == "final" else "done"
+        p.write_text(json.dumps(st), "utf-8")
+        self.assertIn("bv finish", self.fails("stage", "final", "done"))
+
+    def test_a_ticket_commit_audits_env_example_and_also_files(self):
+        self.to_build()
+        self.touch(".env.example", "API_KEY=\n")
+        self.touch("requirements.txt", "requests\n")
+        rec, _ = bv.ticket_audit(self.root, self.state(), bv.find_ticket(self.state(), "01"), ["requirements.txt"])
+        self.assertEqual(rec["files"], 2)
+
+    def test_a_held_file_is_waited_for(self):
+        calls = []
+
+        def replace(src, dst):
+            calls.append(src)
+            if len(calls) < 3:
+                raise PermissionError("held")
+        with mock.patch.object(bv.os, "replace", replace), mock.patch.object(bv.time, "sleep"):
+            bv.replace_retry("a", "b", "busy")
+        self.assertEqual(len(calls), 3)
+        with mock.patch.object(bv.os, "replace", side_effect=PermissionError("held")), \
+                mock.patch.object(bv.time, "sleep"), self.assertRaises(bv.Fail):
+            bv.replace_retry("a", "b", "busy")
+
+
+class JournalTest(Base):
+    def test_parallel_hooks_never_mix_their_lines(self):
+        self.init()
+        st = self.state()
+
+        def write(n):
+            for i in range(40):
+                bv.events.append(self.root, st, "main", {"k": "tool", "n": n, "i": i, "s": "x" * 2000})
+        threads = [threading.Thread(target=write, args=(n,)) for n in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        rows = bv.events.read_agents(self.root, st)["main"]
+        self.assertEqual(len(rows), 160)  # read_agents skips a broken line: a mixed write would lose rows
+
+    def test_a_huge_output_is_cut_before_masking_and_keeps_no_secret(self):
+        self.init()
+        token = "ghp_" + "b" * 36
+        out = "x" * (bv.events.OUT_CAP - 10) + token + "y" * 5_000_000
+        name, size = bv.events.write_out(self.root, self.state(), "tu-big", {}, out)
+        text = (bv.events.live_dir(self.root, self.state()) / "out" / name).read_text("utf-8")
+        self.assertNotIn(token[:20], text)
+        self.assertIn("truncated", text)
+
+
+@unittest.skipUnless(os.name == "nt", "the cmd launcher is Windows only")
+class CmdLauncherTest(unittest.TestCase):
+    def test_bv_cmd_finds_python_and_runs_hooks_through_guard(self):
+        cmd = Path(bv.__file__).resolve().parents[1] / "bin" / "bv.cmd"
+        with tempfile.TemporaryDirectory() as d:
+            r = subprocess.run(["cmd", "/c", str(cmd), "status"], cwd=d, capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("No run", r.stdout)
+            r = subprocess.run(["cmd", "/c", str(cmd), "hook", "pre-tool"], cwd=d, input="{}", capture_output=True,
+                               text=True, encoding="utf-8")
+            self.assertEqual((r.returncode, r.stderr), (0, ""))
+
+
 @unittest.skipUnless(bv.shutil.which("node"), "node is not installed: the dashboard's script is not run")
 class DashboardPageTest(unittest.TestCase):
+    def node(self, names, script):
+        page = (Path(bv.__file__).resolve().parent / "dashboard.html").read_text("utf-8")
+        lines = [next(l for l in page.splitlines() if l.startswith(f"const {n} = ")) for n in names]
+        r = subprocess.run(["node", "-e", "\n".join(lines) + "\n" + script], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_the_ticket_is_read_as_the_guard_reads_it(self):
+        got = self.node(["ticketOf"], """const tk = [{id: "01"}, {id: "02"}, {id: "F1"}];
+console.log(JSON.stringify(["Ticket 1: login", "Ticket 02: depends on T01", "Review of task #2", "Ticket F1: fixes",
+  "Blind acceptance"].map(d => ticketOf(d, tk) ?? null)));""")
+        self.assertEqual(got, ["01", "02", "02", "F1", None])
+        for text in ("Ticket 1: login", "Ticket 02: depends on T01", "Review of task #2"):
+            self.assertEqual(bv.guard.ticket_ref(text), got[["Ticket 1: login", "Ticket 02: depends on T01",
+                                                               "Review of task #2"].index(text)])
+
+    def test_the_audit_line_names_what_still_blocks(self):
+        got = self.node(["auditLine"], """const au = {head: "abcdef1234", accepted: {"s-2": "fp"},
+  findings: [{id: "s-1", sev: "high"}, {id: "s-2", sev: "blocker"}, {id: "d-1", sev: "low"}]};
+console.log(JSON.stringify(auditLine(au)));""")
+        self.assertEqual(got, "Audit abcdef1: blocker 1 · high 1 · medium 0 · low 1 · open blocking 1")
     def test_the_agent_result_survives_an_empty_second_stop(self):
         page = (Path(bv.__file__).resolve().parent / "dashboard.html").read_text("utf-8")
         line = next(l for l in page.splitlines() if l.startswith("const agentLast = "))
@@ -969,6 +1115,12 @@ class ServerTest(Base):
             self.assertIn(b"Software-Architector", page.read())
             cookie = page.headers["Set-Cookie"].split(";")[0]
             self.assertIn("HttpOnly", page.headers["Set-Cookie"])
+            self.assertTrue(cookie.startswith(f"sa_key_{port}="), cookie)  # one cookie per port: two projects, two keys
+            other = urllib.request.Request(f"http://127.0.0.1:{port}/agents.json", headers={"Cookie": f"sa_key={key}"})
+            with self.assertRaises(urllib.error.HTTPError) as cm:  # another port's cookie name is not this server's
+                urllib.request.urlopen(other)
+            cm.exception.close()
+            srv.handle_error(None, ("127.0.0.1", 1))  # a dropped browser connection prints nothing to the monitor
             bv.guard.journal("post-tool", {"tool_name": "Bash", "tool_input": {"command": "pytest"},
                                            "tool_response": {"stdout": "3 passed"}, "tool_use_id": "tu1",
                                            "agent_id": "a1"}, self.root, self.state())

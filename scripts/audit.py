@@ -72,6 +72,19 @@ CODE_LIKE = re.compile(
     r"(?:(?:def|class)\s+\w+.*:|(?:if|elif|else|for|while|with|try|except|finally)\b.*:|"
     r"import\s+[\w.]+.*|from\s+[\w.]+\s+import\s+\w.*|(?:const|let|var|function)\s+[\w$]+.*|return\b.*[;)\]]|"
     r"[\w.$\[\]'\"]+\s*[+\-*/]?=(?!=)\s*\S.*|[\w.$]+\(.*\)\s*;?|[{}()\[\]]+\s*;?|.*;)\s*")
+# `x = foo(1)` is code, `x = the number of items` is a sentence: three plain words in a row
+PROSE = re.compile(r"\b[A-Za-z]{2,} [A-Za-z]{2,} [A-Za-z]{2,}\b")
+STRONG_CODE = re.compile(r"(?:def|class)\s+\w+.*:|(?:if|elif|else|for|while|with|try|except|finally)\b.*:|"
+                         r"import\s+[\w.]+.*|from\s+[\w.]+\s+import\s+\w.*|(?:const|let|var|function)\s+[\w$]+.*|"
+                         r"[\w.$]+\(.*\)\s*;?|[{}()\[\]]+\s*;?")
+
+
+def code_like(body):
+    """A comment's text that reads as code: a keyword line or a call always; an assignment or a `…;` line only when
+    it is not a sentence."""
+    return bool(STRONG_CODE.fullmatch(body.strip()) or CODE_LIKE.fullmatch(body) and not PROSE.search(body))
+
+
 TEST_FILE = re.compile(r"(?:^|/)(?:tests?|__tests__|spec)/|(?:^|/)(?:test_[^/]*|conftest\.py)$|_test\.\w+$|\.(?:test|spec)\.\w+$")
 ENTRY_NAMES = {"main", "index", "app", "cli", "server", "manage", "setup", "wsgi", "asgi", "__main__", "run"}
 CONFIG_NAME = re.compile(r"^\.|(?:^|[._-])(?:config|conf|settings|rc)(?:[._-]|$)", re.I)
@@ -168,13 +181,21 @@ def line_text(text, n):
     return lines[n - 1] if 0 < n <= len(lines) else ""
 
 
+CALL_LINES = 5  # how far a call's arguments are read past its first line
+
+
 def scan_lines(out, rel, text):
     ext = lang(rel)
     rules = [r for r in RULES if ext in r[2]]
-    for n, line in enumerate(text.splitlines(), 1):
+    lines = text.splitlines()
+    for n, line in enumerate(lines, 1):
         comment = bool(COMMENT.match(line))
+        # a call's arguments may go on over the next lines (`yaml.load(f,` then `Loader=SafeLoader)`): a rule whose
+        # lookahead clears a safe call reads them too, so the safe argument on the next line counts
+        window = "\n".join(lines[n - 1:n + CALL_LINES])
         for rule, sev, _, rx, in_comments in rules:
-            if (in_comments or not comment) and rx.search(line):
+            m = (in_comments or not comment) and rx.search(line)
+            if m and ("(?!" not in rx.pattern or rx.match(window, m.start())):
                 snippet = guard.mask_secrets(" ".join(line.split()))[:120]
                 out.add("dead" if rule in DEAD_RULES else "security", rule, sev, rel, n, line, f"{MESSAGES[rule]}: {snippet}")
 
@@ -185,7 +206,7 @@ def scan_commented_code(out, rel, text):
     for n, line in enumerate(text.splitlines() + [""], 1):
         m = rx.match(line)
         body = m.group(1).strip() if m else ""
-        if m and body and not re.search(r"noqa|type:|pragma|-\*-", body) and CODE_LIKE.fullmatch(body):
+        if m and body and not re.search(r"noqa|type:|pragma|-\*-", body) and code_like(body):
             run.append((n, line))
             continue
         if len(run) >= 3:
@@ -233,7 +254,8 @@ def scan_unused_names(out, rel, text, refs):
         public = set(re.findall(r"['\"](\w+)['\"]", m.group(1))) if m else set()
         for d in PY_DEF.finditer(text):
             name, n = d.group(1) or d.group(2), line_of(text, d.start())
-            above = next((x.strip() for x in reversed(lines[:n - 1]) if x.strip()), "")
+            # a comment between the decorator and the def does not hide the decorator
+            above = next((x.strip() for x in reversed(lines[:n - 1]) if x.strip() and not x.strip().startswith("#")), "")
             if name == "main" or name.lower().startswith("test") or name in public or above.startswith("@"):
                 continue
             if len(re.findall(rf"\b{re.escape(name)}\b", text)) < 2 and not refs.elsewhere(name, rel):
@@ -368,24 +390,38 @@ def parse_cargo(data):
         yield adv.get("package") or (v.get("package") or {}).get("name"), None, f"{adv.get('id')} {adv.get('title') or ''}"
 
 
+UNSCANNED_LOCKS = {"pnpm-lock.yaml", "yarn.lock", "bun.lockb", "poetry.lock", "uv.lock", "Pipfile.lock", "go.sum",
+                   "composer.lock", "Gemfile.lock"}
+
+
 def run_tools(root, files, env, runner=None):
-    """The installed scanners for the manifests at the project root: ({tool: ran|missing|error}, findings).
+    """The installed scanners for the manifests of every folder: ({tool: ran|missing|error|unsupported}, findings).
     shortcut: `cargo audit` without the cargo-audit plugin reads as error, not missing; both mean "not checked"."""
     runner = runner or run_tool
-    top = {f for f in files if "/" not in f}
-    reqs = sorted(f for f in top if REQ_FILE.fullmatch(f))
-    plan = []
-    if "package-lock.json" in top:
-        plan.append(("npm", ["npm", "audit", "--json"], "package-lock.json", parse_npm))
-    if reqs or "pyproject.toml" in top:
-        args = [x for r in reqs for x in ("-r", r)] or ["."]
-        plan.append(("pip-audit", ["pip-audit", "-f", "json", *args], reqs[0] if reqs else "pyproject.toml", parse_pip))
-    if "Cargo.lock" in top:
-        plan.append(("cargo-audit", ["cargo", "audit", "--json"], "Cargo.lock", parse_cargo))
-    tools, out = {}, Findings()
-    for name, argv, rel, parse in plan:
+    folders = {}  # every folder with a manifest is a project of its own (a monorepo's `web/`, `api/`)
+    for f in files:
+        if not is_artifact(f) and not is_records(f):
+            d, _, name = f.rpartition("/")
+            folders.setdefault(d, set()).add(name)
+    plan, tools = [], {}
+    for d in sorted(folders):
+        top, at, tag = folders[d], f"{d}/" if d else "", f" ({d})" if d else ""
+        cwd = Path(root) / d if d else root
+        reqs = sorted(f for f in top if REQ_FILE.fullmatch(f))
+        if "package-lock.json" in top:
+            plan.append((f"npm{tag}", ["npm", "audit", "--json"], at + "package-lock.json", parse_npm, cwd))
+        if reqs or "pyproject.toml" in top:
+            args = [x for r in reqs for x in ("-r", r)] or ["."]
+            plan.append((f"pip-audit{tag}", ["pip-audit", "-f", "json", *args], at + (reqs[0] if reqs else "pyproject.toml"),
+                         parse_pip, cwd))
+        if "Cargo.lock" in top:
+            plan.append((f"cargo-audit{tag}", ["cargo", "audit", "--json"], at + "Cargo.lock", parse_cargo, cwd))
+        # shortcut: no scanner of these is wired in; they are named "not checked", never passed as clean
+        tools.update({at + f: "unsupported" for f in sorted(top & UNSCANNED_LOCKS)})
+    out = Findings()
+    for name, argv, rel, parse, cwd in plan:
         try:
-            _, text = runner(argv, root, env)  # a scanner exits non-zero when it finds something: the JSON decides
+            _, text = runner(argv, cwd, env)  # a scanner exits non-zero when it finds something: the JSON decides
             found = list(parse(json.loads(text)))
         except FileNotFoundError:
             tools[name] = "missing"

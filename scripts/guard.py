@@ -3,14 +3,19 @@
 Active only while a run is open in the project (.software-architector/state.json, finishedAt empty, guard != off),
 so the plugin never gets in the way of ordinary sessions. Block = exit 2 with the reason on stderr.
 """
+import fnmatch
 import json
 import os
 import re
 import shlex
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
+
+if sys.version_info < (3, 9):
+    sys.exit("bv: Python 3.9+ is required, this is " + sys.version.split()[0])
 
 SECRET_PATTERNS = [
     ("OpenAI/Anthropic key", r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}"),
@@ -28,7 +33,7 @@ SECRET_PATTERNS = [
      r"[\w.-]*['\"]?\s*[:=]\s*['\"]?(?:Bearer\s+|Basic\s+)?([A-Za-z0-9+/_=-]{32,})"),
 ]
 SECRET_RES = [(n, re.compile(p)) for n, p in SECRET_PATTERNS]
-URL_CREDS = re.compile(r"\b[a-z][a-z0-9+.-]*://([^\s:/@]+):([^\s@/]{3,})@([^\s/:]+)")
+URL_CREDS = re.compile(r"\b[a-z][a-z0-9+.-]*://([^\s:/@]+):([^\s@/]+)@([^\s/:]+)")  # a 2-letter password is one too
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "0.0.0.0", "host.docker.internal", "db", "postgres", "redis", "mysql")
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
 
@@ -42,7 +47,7 @@ PROTECTED_MENTION = re.compile(r"\.software-architector(?:[/\\]+(?:state\.|live\
 PROTECTED_WHY = ("Only bv and the hooks write state.json and the journal in .software-architector/live/: a forged gate or event "
                  "would pass for proof. Change the state with bv commands")
 # Isolated checkers: they must judge the product by the brief, not by the run's own records.
-ISOLATED = {"bv-blind": ("brief-",), "bv-coverage": ("brief-", "spec.md")}
+ISOLATED = {"bv-blind": re.compile(r"brief-[^/\\]*\.md", re.I), "bv-coverage": re.compile(r"brief-[^/\\]*\.md|spec\.md", re.I)}
 # It reads the untrusted web: one output file, so text on a page cannot steer it into the project.
 SINGLE_FILE = {"bv-research": "research.md", "bv-scout": "notes.md"}
 
@@ -69,12 +74,24 @@ BASH_DENY = [
 ]
 BASH_DENY_RES = [(re.compile(p, re.I), why) for p, why in BASH_DENY]
 # a real .env as a word of the command, in any role: `cat .env`, `grep K .env`, `open('.env')`, `cp .env x`, `< .env`
-ENV_WORD = re.compile(r"(?:^|[\s/\\=(<:,])\.env(?:\.(?!example\b)[\w.-]+)?(?=$|[\s;&|)>,:])", re.I)
+ENV_TEMPLATES = ("example", "sample", "template", "dist")  # committed templates with names only, no values
+ENV_WORD = re.compile(r"(?:^|[\s/\\=(<:,])\.env(?:\.(?!(?:" + "|".join(ENV_TEMPLATES) + r")\b)[\w.-]+)?(?=$|[\s;&|)>,:])",
+                      re.I)
 
 # Read-only agents: Bash stays for `git show` and test runs, but not for changing files or history.
-READ_ONLY = ("bv-reviewer", "bv-scout")  # the scout writes notes.md with Write, its Bash only reads
+READ_ONLY = ("bv-reviewer", "bv-scout", "bv-memory")  # the scout and memory write with Write/Edit, their Bash only reads
+# what the writers of the final phase may write, relative to the project (their agent files say the same)
+AGENT_FILES = {"bv-adr": ("docs/adr/", "CONTEXT.md", "GLOSSARY.md"),
+               "bv-memory": ("AGENTS.md", "CLAUDE.md", "docs/architecture.md")}
 # .NET file calls from PowerShell write without any command name: `[IO.File]::WriteAllText(...)`
 DOTNET_WRITE = r"\[(?:System\.)?IO\.(?:File|Directory)\]::(?:Write|Append|Create|Copy|Move|Delete|Replace|Open)\w*"
+DOTNET_CALL = re.compile(DOTNET_WRITE + r"\s*\(([^)]*)\)", re.I)
+# downloads and archives write files too: their output path is an option, not the last argument
+FETCH_WRITE = (r"\bcurl(?:\.exe)?\b[^;&|\n]*\s(?:-[a-zA-Z]*[oO]|--output|--remote-name)\b|\bwget\b|"
+               r"\btar\b[^;&|\n]*\s-[a-zA-Z]*[xc][a-zA-Z]*\b|\btar\s+[a-zA-Z]*[xc][a-zA-Z]*\s|"
+               r"\btar\b[^;&|\n]*\s--(?:extract|create)\b|\bunzip\b|"
+               r"\b(?:Expand-Archive|Compress-Archive)\b|\b(?:Invoke-WebRequest|iwr|Invoke-RestMethod|irm)\b[^;&|\n]*-OutFile\b|"
+               r"\bsed\b[^;&|\n]*\s(?:-[a-zA-Z]*i|--in-place)")
 # a command name is a token of its own: `src/rm.js`, `src/patch/`, `--patch`, `%cp` and `test:touch` are not commands
 WRITE_CMD = re.compile(
     r"(?<![\w%:=.-])(?:tee|mv|cp|rm|rmdir|mkdir|touch|truncate|dd|patch|chmod|chown|install|ln|unlink|"
@@ -83,8 +100,8 @@ WRITE_CMD = re.compile(
     r"git(?:\.exe)?\s+(?:add|commit|apply|am|merge|cherry-pick|checkout|switch|restore|reset|revert|rm|mv|pull|fetch)|"
     r"(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:install|i|ci|add|update|up|remove|rm|uninstall|link)|"
     r"(?:pip3?|uv|poetry|cargo|go)\s+(?:install|add|get|sync|remove)|"
-    r"Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Move-Item|Copy-Item|Rename-Item|Clear-Content)\b|" + DOTNET_WRITE,
-    re.I)
+    r"Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Move-Item|Copy-Item|Rename-Item|Clear-Content)\b|" + DOTNET_WRITE
+    + "|" + FETCH_WRITE, re.I)
 # shortcut: a script file run by an interpreter (`python tool.py`) and text built at run time (variables, base64) are
 # not parsed for writes; a rail against mistakes, not a sandbox
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n([\s\S]*?)\n\s*\2\b|@'\r?\n[\s\S]*?\n'@|@\"\r?\n[\s\S]*?\n\"@")
@@ -101,7 +118,11 @@ INTERPRETER = re.compile(r"(?:^|[;&|(\n])\s*(?:[^\s;&|]*[/\\])?(?:node|nodejs|de
 INLINE_WRITE = re.compile(r"writeFile|appendFile|createWriteStream|rmSync|unlinkSync|renameSync|write_text|write_bytes|"
                           r"shutil\.(?:copy|move|rmtree)|\bopen\([^)]*(?:,|mode\s*=)\s*['\"][wax+]|\.open\(\s*['\"][wax]|"
                           r"\bos\.(?:remove|unlink|rename|replace|makedirs|mkdir|rmdir|system)\b|"
-                          r"\bfs\.(?:promises\.)?(?:unlink|rm|rmdir|mkdir|copyFile|cp|rename|truncate)\b")
+                          r"\bfs\.(?:promises\.)?(?:unlink|rm|rmdir|mkdir|copyFile|cp|rename|truncate)\b|"
+                          # pathlib, a child process (it can run anything), Bun and Deno
+                          r"\.(?:unlink|touch|mkdir|rmdir|rename|symlink_to|hardlink_to)\(|\bPath\([^)]*\)\.replace\(|"
+                          r"\bsubprocess\.|\bchild_process\b|\bexecSync\b|\bspawnSync\b|\bBun\.write\b|"
+                          r"\bDeno\.(?:write\w*|remove|rename|mkdir|copyFile|truncate\w*)\b")
 NULL_SINKS = ("/dev/null", "nul")
 HEAD_QUOTED = re.compile(r"((?:^|[;&|(\n])\s*)(" + QUOTED.pattern + ")")
 CHECKOUT = re.compile(GIT + r"checkout\b([^;&|\n]*)", re.I)
@@ -128,8 +149,8 @@ MAIN_WRITE_CMD = re.compile(
     r"(?<![\w%:=.-])(?:cp|mv|rm|rmdir|touch|truncate|dd|ln|unlink|copy|move|del|erase|ren|rd|xcopy|robocopy|"
     r"ni|cpi|mi|ri|rni|clc)(?:\.exe)?(?![\w./-])|"
     r"\b(?:tee|sed\s+-[a-zA-Z]*i|Set-Content|Add-Content|Out-File|Clear-Content|New-Item|Copy-Item|Move-Item|"
-    r"Remove-Item|Rename-Item|git(?:\.exe)?\s+(?:add|commit|apply|am|merge|cherry-pick|revert|rm|mv))\b|" + DOTNET_WRITE,
-    re.I)
+    r"Remove-Item|Rename-Item|git(?:\.exe)?\s+(?:add|commit|apply|am|merge|cherry-pick|revert|rm|mv))\b|" + DOTNET_WRITE
+    + "|" + FETCH_WRITE, re.I)
 MAIN_NO_CODE = ("the Software-Architector orchestrator does not write project code ({}). Give the change to an executor "
                 "(subagent software-architector:bv-executor) or, if the user explicitly asks for a manual change, "
                 "run `bv set guard=off` and tell the user")
@@ -153,19 +174,56 @@ def dequote(cmd):
     return re.sub(r"[\"'`^]", "", cmd)
 
 
+def strip_comments(cmd):
+    """Shell comments out, quotes respected: `# don't` must not open a quote that hides the next lines from the checks.
+    A heredoc body is left as it is (data, or the code of the program it feeds)."""
+    out, last = [], 0
+    for m in HEREDOC.finditer(cmd):
+        out += [_strip(cmd[last:m.start()]), m.group(0)]
+        last = m.end()
+    return "".join(out + [_strip(cmd[last:])])
+
+
+def _strip(text):
+    out, quote, i = [], None, 0
+    while i < len(text):
+        c = text[i]
+        if quote:
+            if c == "\\" and quote == '"' and i + 1 < len(text):
+                out.append(text[i:i + 2])
+                i += 2
+                continue
+            quote = None if c == quote else quote
+        elif c in "'\"":
+            quote = c
+        elif c == "#" and (i == 0 or text[i - 1] in " \t\n;&|("):
+            end = text.find("\n", i)
+            i = len(text) if end < 0 else end
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def shell_text(cmd):
+    """What a Bash/PowerShell command runs, as the checks read it: comments out, heredoc data out, nested shells in."""
+    return unnest(without_data(strip_comments(cmd)))
+
+
 def writes(cmd):
     """The command changes files somehow: a write command, a redirect or an interpreter writing inline."""
     b = bare(cmd)
     return bool(WRITE_CMD.search(b) or MAIN_WRITE_CMD.search(b) or redirect_targets(cmd) or inline_write(cmd))
 
 
-def check_protected(cmd, root):
-    if writes(cmd) and PROTECTED_MENTION.search(dequote(cmd)):
+def check_protected(cmd, root, cwd=None):
+    # quoted text is data (`echo "see .software-architector" > notes`), except the code an interpreter runs inline
+    if writes(cmd) and PROTECTED_MENTION.search(dequote(cmd) if inline_write(cmd) else bare(cmd)):
         return PROTECTED_WHY
-    for t in redirect_targets(cmd):
-        p = Path(re.sub(r"^/([A-Za-z])/", r"\1:/", t))
-        rel = rel_to(root, p if p.is_absolute() else root / p)
-        if rel and PROTECTED_REL.match(rel):
+    for p in write_targets(cmd, cwd or root):  # every path it writes, quoted or not, `cd` followed
+        rel = rel_to(root, p)
+        if rel and (PROTECTED_REL.match(rel) or rel.lower().rstrip("/") in (".software-architector",
+                                                                             ".software-architector/live")):
             return PROTECTED_WHY
     return None
 
@@ -189,7 +247,9 @@ def check_checkout(text):
 
 def deny_reason(cmd):
     """Irreversible or outward commands, matched as written and as the shell runs them (quotes and escapes removed)."""
-    forms = {cmd, dequote(cmd)}
+    # a lone bv call runs bv, not its arguments: `bv add concerns "avoid git push"` pushes nothing (bv checks the
+    # commands it is given to run itself, see check_bv_set and bv's cmd_set)
+    forms = {bare(cmd)} if is_bv(cmd) else {cmd, dequote(cmd)}
     forms |= {GIT_GLOBAL_OPTS.sub("git ", f) for f in forms}  # `git -C . push` is still a push
     for rx, why in BASH_DENY_RES:
         if any(rx.search(f) for f in forms):
@@ -270,6 +330,10 @@ def write_targets(cmd, root):
         if name == "cd" and args:
             base = resolve(base, args[0]) or base
             continue
+        fetched = fetch_targets(name, args, base)
+        if fetched is not None:
+            out += fetched
+            continue
         paths, pos, skip = [], [], False
         for i, w in enumerate(args):
             if skip:
@@ -294,6 +358,65 @@ def write_targets(cmd, root):
         elif name in ALL_ARGS:
             paths += pos[:1] if name in ("set-content", "sc", "add-content", "ac", "out-file") else pos
         out += [resolve(base, p) or Path(p) for p in paths]
+    return out + (dotnet_targets(cmd, root) or [])
+
+
+def opt_value(args, *names):
+    """The value of the first of these options: `-o f`, `--output=f`, `-of` is not split (cURL bundles flags)."""
+    for i, w in enumerate(args):
+        for n in names:
+            if w == n and i + 1 < len(args):
+                return args[i + 1]
+            if n.startswith("--") and w.startswith(n + "="):
+                return w[len(n) + 1:]
+    return None
+
+
+def fetch_targets(name, args, base):
+    """Where a download or an archive command writes; None for any other command. Without an explicit output path
+    it writes into the current folder, so that folder is the target."""
+    def at(p):
+        return [resolve(base, p) or Path(p)] if p else [base]
+    low = [a.lower() for a in args]
+    if name == "curl":
+        out = opt_value(args, "-o", "--output")
+        bundled = any(re.fullmatch(r"-[a-zA-Z]*[oO][a-zA-Z]*", a) for a in args)
+        return at(out) if out else [base] if bundled or "--remote-name" in args else []
+    if name == "wget":
+        out = opt_value(args, "-O", "--output-document")
+        return [] if out == "-" else at(out or opt_value(args, "-P", "--directory-prefix"))
+    if name in ("invoke-webrequest", "iwr", "invoke-restmethod", "irm"):
+        out = opt_value(low, "-outfile")
+        return at(args[low.index("-outfile") + 1]) if out else []
+    if name == "unzip":
+        return at(opt_value(args, "-d"))
+    if name in ("expand-archive", "compress-archive"):
+        out = opt_value(low, "-destinationpath")
+        return at(args[low.index("-destinationpath") + 1]) if out else [base]
+    if name == "tar":
+        flags = "".join(a.lstrip("-") for a in args[:1]) + "".join(a[1:] for a in args[1:] if re.fullmatch(r"-[a-zA-Z]+", a))
+        if "x" in flags or "--extract" in args:
+            return at(opt_value(args, "-C", "--directory"))
+        if "c" in flags or "--create" in args:
+            return at(opt_value(args, "-f", "--file"))
+        return []
+    return None
+
+
+def dotnet_targets(cmd, base):
+    """Literal path arguments of .NET file calls (`[IO.File]::WriteAllText("a.txt", …)`); None when one is computed
+    (a variable, an expression), so the call cannot be checked."""
+    out = []
+    for m in DOTNET_CALL.finditer(cmd):
+        args = [a.strip() for a in m.group(1).split(",")]
+        method = m.group(0).split("::", 1)[1].lower()
+        arg = args[1] if method.startswith(("copy", "move", "replace")) and len(args) > 1 else args[0]
+        q = re.fullmatch(r"(['\"])(.+)\1", arg)
+        if not q:
+            return None
+        out.append(resolve(base, q.group(2)) or Path(q.group(2)))
+    if re.search(DOTNET_WRITE, cmd, re.I) and not DOTNET_CALL.search(cmd):
+        return None
     return out
 
 
@@ -346,6 +469,9 @@ def check_executor(root, st, data, paths):
         if zone is None:
             flying = [t for t in st.get("tickets") or [] if t.get("status") in ("in-progress", "repair")]
             tid = agent_ticket(root, st, data.get("agent_id"))
+            if not tid and len(flying) > 1:  # which ticket is unknown: the union of zones would let it write another's
+                return ("the journal does not name this executor's ticket and several are in flight: launch each executor "
+                        "with run_in_background: true and description \"Ticket NN: …\"")
             mine = [t for t in flying if t.get("id") == tid] if tid else flying
             zone = [z for t in mine for z in t.get("zone") or []]
         if not in_zone(rel, zone):
@@ -383,10 +509,33 @@ def outside_protected(path, root):
     return rel is not None and rel.lower().startswith(".claude/") or same_path(str(p.parent), str(Path.home() / ".claude"))
 
 
+FAR_WHY = ("during a run, files outside the project are written only in the temp folder (scratchpad, clones) and in "
+           "Claude's project memory and plans (~/.claude/projects/, ~/.claude/plans/); {} is none of them. If the user "
+           "asks for it, run `bv set guard=off`")
+
+
+def free_outside(p):
+    """Outside the project, the places a run may write: the temp folders and Claude's own project memory."""
+    tops = {Path(tempfile.gettempdir()), Path.home() / ".claude" / "projects", Path.home() / ".claude" / "plans"}
+    tops |= {Path(os.environ[k]) for k in ("TEMP", "TMP", "TMPDIR") if os.environ.get(k)}
+    if os.name != "nt":
+        tops |= {Path("/tmp"), Path("/var/folders")}
+    try:
+        p = Path(p).resolve()
+    except (OSError, ValueError, RuntimeError):
+        return False
+    return any(is_under(p, t.resolve()) for t in tops)
+
+
 def check_outside(paths, root):
     for p in paths:
         if outside_protected(p, root) or CLAUDE_FILE.search(str(p)) and "$" in str(p):
             return OUTSIDE_WHY
+        s = str(p).replace("\\", "/")
+        if re.search(r"[$%~]", s) or s.startswith("/dev/") or s.lower() in NULL_SINKS:
+            continue  # a variable unknown here, or a device: not a file of anyone's
+        if rel_to(root, p) is None and not free_outside(p):
+            return FAR_WHY.format(Path(p).as_posix())
     return None
 
 
@@ -398,10 +547,14 @@ def mentions_root(text, root):
     return any(re.search(re.escape(f) + r"(?![\w.-])", t) for f in forms)
 
 
-def check_isolated(agent, tool, ti, root, cwd):
+def check_isolated(agent, tool, ti, root, cwd, st=None):
     """Independent checkers judge by the brief and the product, never by the run's records (any case, any glob)."""
     blob = json.dumps(ti, ensure_ascii=False).replace("\\\\", "/")
-    brief = tool == "Read" and Path(str(ti.get("file_path", ""))).name.startswith(ISOLATED[agent])
+    # a brief (and for coverage the spec) of this run, by its exact name: not a `spec.md.bak`, not another run's file
+    p = Path(str(ti.get("file_path", "")))
+    here = (st or {}).get("dir") and root / ".software-architector" / st["dir"]
+    brief = (tool == "Read" and bool(ISOLATED[agent].fullmatch(p.name)) and bool(here)
+             and same_path(str((p if p.is_absolute() else cwd / p).resolve().parent), str(Path(here).resolve())))
     closed = f"{agent}: .software-architector/ is closed to an independent check; judge by the brief and the product"
     if brief:
         return None
@@ -498,8 +651,20 @@ def unnest(cmd, depth=3):
 
 def check_read_only(cmd):
     if WRITE_CMD.search(bare(cmd)) or redirect_targets(cmd) or inline_write(cmd):
-        return "this agent (reviewer, scout) only reads: Bash without file writes and without git changes (git show/diff/log, test runs, node -e)"
+        return "this agent only reads in the shell: Bash without file writes and without git changes (git show/diff/log, test runs, node -e)"
     return None
+
+
+def agent_files(agent, st):
+    """The files a final-phase writer may write: its fixed list, plus the memory file and its proposal for bv-memory."""
+    own = list(AGENT_FILES[agent])
+    if agent == "bv-memory":
+        own += [st.get("memoryFile") or "AGENTS.md", f".software-architector/{st.get('dir', '')}/memory-proposal.md"]
+    return list(dict.fromkeys(own))
+
+
+def own_file(agent, rel, st):
+    return any(fold(rel) == fold(f) or f.endswith("/") and fold(rel).startswith(fold(f)) for f in agent_files(agent, st))
 
 
 def check_agent_commit(cmd):
@@ -510,7 +675,7 @@ def check_agent_commit(cmd):
     return None
 
 
-def check_main_bash(cmd, root):
+def check_main_bash(cmd, root, cwd=None):
     """The orchestrator keeps the books; project code is written by executors (rule 5), also through the shell."""
     why = MAIN_NO_CODE.format("through the shell") + "; `bv commit` commits a ticket"
     if MAIN_WRITE_CMD.search(bare(cmd)) or inline_write(cmd):
@@ -520,7 +685,7 @@ def check_main_bash(cmd, root):
         if t.startswith(("$", "~", "%")):
             continue  # $TEMP and the like: outside the project
         p = Path(t)
-        rel = rel_to(root, p if p.is_absolute() else root / p)
+        rel = rel_to(root, p if p.is_absolute() else (cwd or root) / p)
         if rel is not None and not (rel.startswith(MAIN_WRITABLE_DIRS) or rel in MAIN_WRITABLE_FILES):
             return why
     return None
@@ -629,7 +794,16 @@ def rel_to(root, path):
 
 
 def is_env_file(name):
-    return name == ".env" or (name.startswith(".env.") and name != ".env.example")
+    return name == ".env" or (name.startswith(".env.") and name[5:].lower() not in ENV_TEMPLATES)
+
+
+def env_pattern(t):
+    """A path or glob that reaches a real .env: `.env.local`, and also `.env*`, `.*`, `**/.e?v`."""
+    name = Path(t.replace("\\", "/")).name
+    if is_env_file(name):
+        return True
+    return name.startswith(".") and bool(re.search(r"[*?\[]", name)) and \
+        any(fnmatch.fnmatchcase(x, name) for x in (".env", ".env.local", ".env.production"))
 
 
 def written_text(tool, ti):
@@ -683,11 +857,14 @@ def decide(data, root, st):
     ti = data.get("tool_input") or {}
     agent = (data.get("agent_type") or "").split(":")[-1]
     main_thread = not data.get("agent_id")
+    cwd = Path(data.get("cwd") or root)  # where the tool runs: a relative path means a file there, not in the root
 
     if agent in ISOLATED:
-        why = check_isolated(agent, tool, ti, root, Path(data.get("cwd") or root))
+        why = check_isolated(agent, tool, ti, root, cwd, st)
         if why:
             return why
+    if not main_thread and tool in ("Skill", "Agent", "Task"):
+        return f"{agent or 'a subagent'}: no skills and no agents inside a run's subagent; return your answer instead"
 
     if tool.startswith("mcp__"):
         why = check_mcp(tool, ti)
@@ -702,14 +879,20 @@ def decide(data, root, st):
         if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
             return f"agent '{agent or '?'}' is not from the run (Software-Architector): during a run it only reads"
         if tool in ("Bash", "PowerShell"):
-            why = check_read_only(unnest(without_data(ti.get("command", ""))))
+            why = check_read_only(shell_text(ti.get("command", "")))
             if why:
                 return f"agent '{agent or '?'}' is not from the run: {why}"
 
     if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
         path = ti.get("file_path") or ti.get("notebook_path") or ""
+        path = path and str(Path(path) if Path(path).is_absolute() else cwd / path)
+        if path and "\0" in path:  # no file system has such a name: whatever it would open is unknown
+            return "a file path with a NUL character"
         if not path or outside_protected(path, root):
             return OUTSIDE_WHY if path else "a write without a file path"
+        why = check_outside([Path(path)], root)
+        if why:
+            return why
         name = Path(path).name
         if agent in SINGLE_FILE and name != SINGLE_FILE[agent]:
             return f"{agent} writes only {SINGLE_FILE[agent]} in the run folder"
@@ -723,9 +906,11 @@ def decide(data, root, st):
         if main_thread and rel is not None and not (rel.startswith(MAIN_WRITABLE_DIRS) or rel in MAIN_WRITABLE_FILES):
             return MAIN_NO_CODE.format(rel)
         if agent == "bv-executor" and path:
-            why = check_executor(root, st, data, [Path(path) if Path(path).is_absolute() else root / path])
+            why = check_executor(root, st, data, [Path(path)])
             if why:
                 return why
+        if agent in AGENT_FILES and rel is not None and not own_file(agent, rel, st):
+            return f"{agent} writes only {', '.join(agent_files(agent, st))}; {rel} is not one of them"
 
     if tool == "Read" and is_env_file(Path(str(ti.get("file_path", ""))).name):
         return "reading .env is forbidden: secrets are not read or repeated; work with variable names"
@@ -737,7 +922,7 @@ def decide(data, root, st):
 
     if tool in ("Grep", "Glob"):
         target = f'{ti.get("path", "")} {ti.get("glob", "")} {ti.get("pattern", "") if tool == "Glob" else ""}'
-        if any(is_env_file(Path(t.replace("\\", "/")).name) for t in target.split()):
+        if any(env_pattern(t) for t in target.split()):
             return "searching .env is forbidden: secrets are not read or repeated; work with variable names"
 
     if tool in ("WebSearch", "WebFetch"):
@@ -747,28 +932,30 @@ def decide(data, root, st):
                     f"search by the technology name, without key values")
 
     if tool in ("Bash", "PowerShell"):
-        raw = unnest(without_data(ti.get("command", "")))
+        raw = shell_text(ti.get("command", ""))
         why = deny_reason(raw)
         if why:
             return f"{why}. If this is really needed, ask the user: the user runs it"
         cmd = GIT_GLOBAL_OPTS.sub("git ", raw)  # `git -C . add -A` is still `git add -A`
-        targets = write_targets(cmd, root)
-        why = check_protected(cmd, root) or check_outside(targets, root)
+        targets = write_targets(cmd, cwd)
+        why = check_protected(cmd, root, cwd) or check_outside(targets, root)
         if why:
             return why
+        unchecked = (dotnet_targets(cmd, cwd) is None
+                     and "a .NET file call with a computed path cannot be checked: write files with the Write/Edit tools")
         if agent == "bv-blind":
-            why = check_blind_shell(st, raw, data.get("cwd") or root) or check_blind(st, targets, cmd)
+            why = check_blind_shell(st, raw, cwd) or unchecked or check_blind(st, targets, cmd)
             if why:
                 return why
         if agent == "bv-executor":
-            why = check_executor(root, st, data, targets) or (
+            why = check_executor(root, st, data, targets) or unchecked or (
                 "an executor writes files with the Write/Edit tools in its zone: a write from an interpreter cannot be checked"
                 if inline_write(cmd) else None)
             if why:
                 return why
         return (check_git_add(cmd) or check_rm(cmd)
                 or (check_read_only(cmd) if agent in READ_ONLY else None)
-                or (check_main_bash(cmd, root) or check_bv_set(raw, root) if main_thread else check_agent_commit(cmd)))
+                or (check_main_bash(cmd, root, cwd) or check_bv_set(raw, root) if main_thread else check_agent_commit(cmd)))
     return None
 
 
@@ -792,13 +979,28 @@ USER_ONLY = [(re.compile(p, re.I), what, full) for p, what, full in (
 BV_WORD = re.compile(r"\bbv\b", re.I)
 
 
+def hatch_words(cmd):
+    """The words an escape hatch is spelled with. In a lone bv call: its options and `key=value` words as the shell
+    splits them, so `--result "without --use-real-env"` is a text, not the flag; anything else: the whole command."""
+    if is_bv(cmd):
+        try:
+            words = [dequote(w) for w in shlex.split(cmd.replace("\\", "/"))]
+        except ValueError:
+            words = None
+        if words is not None:
+            return " " + " ".join(w for w in words if not re.search(r"\s", w)
+                                  and (w.startswith("-") or "=" in w or w.lower() == "init"))
+    return dequote(cmd)
+
+
 def user_only(data, st):
     """("ask" | "deny", reason) for a bv call that opens an escape hatch; None for anything else."""
     if data.get("tool_name") not in ("Bash", "PowerShell"):
         return None
-    cmd = dequote(unnest(without_data((data.get("tool_input") or {}).get("command", ""))))
-    if not BV_WORD.search(cmd):
+    cmd = shell_text((data.get("tool_input") or {}).get("command", ""))
+    if not BV_WORD.search(dequote(cmd)):
         return None
+    cmd = hatch_words(cmd)
     for rx, what, full in USER_ONLY:
         if not rx.search(cmd):
             continue
@@ -869,6 +1071,20 @@ def run_hook(event):
         data = json.loads(sys.stdin.read() or "{}")
     except json.JSONDecodeError:
         return 0  # malformed input: never break the session on our side
+    if not isinstance(data, dict):
+        return 0
+    try:
+        return hook_event(event, data)
+    except Exception as e:  # noqa: BLE001 — exit 1 lets the tool run: a bug of the guard must not open the gate
+        tool = str(data.get("tool_name", ""))
+        if event == "pre-tool" and (tool in WRITE_CLASS or tool.startswith("mcp__")):
+            print(f"Software-Architector: the guard check crashed ({e!r}), so the write call was not let through. "
+                  f"Retry; if it repeats, run `bv doctor`", file=sys.stderr)
+            return 2
+        return 0
+
+
+def hook_event(event, data):
     root = project_root(data)
     st = active_state(root)
     if st is None:

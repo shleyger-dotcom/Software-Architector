@@ -39,6 +39,7 @@ A list of edits to existing code is usually T0.
 - [ ] each checkable, and false on the starting commit
 ```
 Field names are a contract with `bv`. Dependencies: numbers or "—". Zone: paths in backticks. No code and no file paths in the body except schemas/state machines.
+- `Blocked by:` only ticket numbers (`01, 02`, `T01`, `F1`) or `—`; `Requirements:` only live rows (not `deferred`/`dropped`). Anything else stops `bv tickets`.
 - `Review: yes` only for: the foundation (ticket 01 if others build on it; Expand) and own code for login/passwords/sessions/2FA, keys, money, deleting/migrating data. Format `yes — foundation` / `yes — <risk>`.
 - `Model: strong` for every `Review: yes` ticket and for a hard algorithm / unfamiliar integration; everything else `regular`.
 - Tickets of only-`A##` rows fly after tickets with `R##`.

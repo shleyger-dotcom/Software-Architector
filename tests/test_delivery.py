@@ -1,6 +1,7 @@
 """'Delivered' must mean proven. Real projects, real commands, real clones: the honest run is accepted and every shortcut is refused."""
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -442,6 +443,48 @@ class AcceptanceCannotBeFakedTest(Delivery):
         self.agent_ran("bv-blind", last=json.dumps(no))
         self.assertIn("the stub is not visible", self.bv("gate", "G4"))
 
+    def test_a_blind_verdict_of_the_wrong_shape_or_word_fails_plainly(self):
+        self.to_acceptance()
+        for bad in ({**BLIND_OK, "run": "ok"}, {**BLIND_OK, "requirements": ["R01 implemented"]},
+                    {**BLIND_OK, "requirements": {"R01": "implemented"}}):
+            self.agent_ran("bv-blind", last=json.dumps(bad))
+            self.assertIn("wrong shape", self.fails("gate", "G4"), bad)
+        self.agent_ran("bv-blind", last=json.dumps({**BLIND_OK, "requirements": []}))
+        self.bv("gate", "G4")
+        self.assertEqual(self.state()["gates"]["G4"]["matched"], 0)  # two rows unchecked: not a negative count
+
+    def test_a_stub_with_an_unknown_verdict_is_not_visible(self):
+        self.plan()
+        self.bv("ticket", "01", "start")
+        self.write_code()
+        self.returned(reqs="R01 placeholder — no price | S01 done")
+        self.bv("commit", "01", "--tests", "1/0")
+        self.review()
+        self.bv("verify")
+        for verdict in (None, "skip"):
+            v = {**BLIND_OK, "requirements": [{"id": "R01", "verdict": verdict}, {"id": "S01", "verdict": "implemented"}]}
+            self.agent_ran("bv-blind", last=json.dumps(v))
+            self.assertIn("the stub is not visible", self.bv("gate", "G4"), verdict)
+
+    def test_deferring_every_scenario_leaves_nothing_to_deliver(self):
+        self.accepted_path()
+        p = self.rdir() / "manifest.md"
+        p.write_text(re.sub(r"(\| S01 \|[^|]*\|) done \|[^|]*\|", r"\1 deferred | next release |", p.read_text("utf-8")),
+                     "utf-8")
+        self.assertIn("no end-to-end scenario is left", " ".join(bv.delivery_problems(self.root, self.state())))
+
+    def test_reopen_starts_a_clean_round(self):
+        self.accepted_path()
+        self.bv("set", "guard=off")
+        self.bv("set", "guard=on")
+        self.bv("finish", "--result", "works")
+        self.bv("reopen")
+        st = self.state()
+        manifest = next(s for s in st["stages"] if s["id"] == "manifest")
+        self.assertTrue(manifest["startedAt"])
+        self.assertEqual((st["audit"], st.get("guardWasOff"), manifest["note"]), (None, False, ""))
+        self.assertTrue(all(not s["note"] for s in st["stages"] if s["id"] != "preflight"))
+
     def test_what_could_not_be_proven_is_named_in_the_verdict(self):
         """Seen in a real run: nobody may send a real email, so such a project could never be accepted at all."""
         self.plan()
@@ -731,10 +774,17 @@ class StageReceiptTest(Delivery):
 
 class ProcessCannotBeSkippedTest(Delivery):
     def test_repair_cannot_be_closed_without_a_new_commit(self):
-        self.plan()
-        self.build()
+        self.plan(review="yes — money")
+        self.build()  # in review: the reviewer's BLOCKING becomes a repair
         self.bv("ticket", "01", "repair", "--note", "red test")
         self.assertIn("status repair", self.fails("ticket", "01", "done"))
+
+    def test_a_done_or_failed_ticket_is_not_repaired_or_retried(self):
+        self.plan()
+        self.build()
+        for action in ("repair", "retry"):
+            self.assertIn("is done", self.fails("ticket", "01", action))
+        self.assertEqual(bv.find_ticket(self.state(), "01")["status"], "done")
 
     def test_reviewed_ticket_needs_the_reviewer_to_have_run_after_the_commit(self):
         self.plan(review="yes — money")

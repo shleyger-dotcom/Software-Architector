@@ -4,7 +4,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Read|Grep|Glob|Bash|PowerShell|WebSearch|WebFetch|AskUserQuestion|Agent|Task|mcp__.*",
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Read|Grep|Glob|Bash|PowerShell|WebSearch|WebFetch|AskUserQuestion|Agent|Task|Skill|mcp__.*",
         "hooks": [
           { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/bv\" hook pre-tool", "timeout": 15 }
         ]

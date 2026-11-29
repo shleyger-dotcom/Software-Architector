@@ -145,6 +145,11 @@ function redThenGreen(acts) {
 // the answer comes in a SubagentHandback call or a SubagentStop; an empty SubagentStop must not hide it (as in the panel)
 const agentLast = events => ([...events].reverse().find(e => (e.k === "agent-stop" || e.tool === "SubagentHandback") && e.last) || {}).last;
 
+// the ticket an agent works on, read from its description as the guard reads it: "Ticket 1: …", "T02", "task #3"
+const ticketOf = (desc, tickets) => { const m = /(?:task\w*|ticket\w*)\s*#?\s*(F?\d+)\b|\bT(F?\d+)\b/i.exec(desc || ""); if (!m) return undefined; const x = (m[1] || m[2]).toUpperCase(); const id = /^\d+$/.test(x) ? x.padStart(2, "0") : x; return (tickets.find(t => t.id === id) || {}).id; };
+// the branch audit in one line: counts by severity and what still blocks the delivery
+const auditLine = au => { if (!au) return ""; const n = s => au.findings.filter(f => f.sev === s).length; const open = au.findings.filter(f => (f.sev === "blocker" || f.sev === "high") && !(au.accepted || {})[f.id]).length; return `Audit ${au.head.slice(0, 7)}: blocker ${n("blocker")} · high ${n("high")} · medium ${n("medium")} · low ${n("low")}` + (open ? ` · open blocking ${open}` : ""); };
+
 function toAgents(files, tickets) {
   const spawns = {};
   for (const evs of Object.values(files)) for (const e of evs) if (e.spawned) spawns[e.spawned] = e;
@@ -158,7 +163,7 @@ function toAgents(files, tickets) {
     const acts = events.filter(e => e.k === "tool" || e.k === "deny");
     const soft = redThenGreen(acts);
     // shortcut: the ticket is found by its id in the spawn description ("Ticket 01: …", "T01 …"); record it on spawn if ids collide
-    const ticket = desc ? (tickets.find(t => new RegExp(`\\bT?${t.id}\\b`, "i").test(desc)) || {}).id : undefined;
+    const ticket = ticketOf(desc, tickets);
     return { id, type, title, events, acts, running: id !== "main" && !!start && !stop,
              start: start ? start.t : (events[0] || {}).t, stop: stop && stop.t, last: agentLast(events),
              tokens: sp && sp.tokens, ms: sp && sp.ms, ticket, soft,
@@ -254,7 +259,9 @@ function renderMain(agents) {
   body.innerHTML = (rejected ? `<div class="result g-bad">Build NOT accepted: ${esc(st.result)}${(st.problems || []).map(p => `<br>· ${esc(p)}`).join("")}</div>`
       : st.finishedAt ? `<div class="result">Build delivered${(st.unproven || []).length ? ", except: " + esc(st.unproven.join(", ")) : ""}: ${esc(st.result)}</div>` : "")
     + (wait !== undefined ? `<div class="wait"><b>⏸ Waiting for you</b>${wait ? `<p>${esc(wait.length > 600 ? wait.slice(0, 600) + " …" : wait)}</p>` : ""}</div>` : "")
+    + (st.guard === "off" && !st.finishedAt ? `<div class="result g-bad">⚠ The run guard is off (guard=off): no bans and no journal</div>` : "")
     + `<h2>Gates</h2><div class="gates">${gates}</div>`
+    + (st.audit ? `<p class="hint${auditLine(st.audit).includes("open blocking") ? " bad" : ""}">${esc(auditLine(st.audit))}</p>` : "")
     + `<h2>Stages${tk.length ? ` · tickets ${tk.filter(t => t.status === "done").length} of ${tk.length}` : ""}</h2><ol class="stages">${stages}</ol>`
     + (loose.length ? `<h2>Other agents</h2>${group(loose)}` : "")
     + `<h2></h2>` + (main ? agentRow(main) : `<p class="hint">Log is empty — actions appear with the first tool call.</p>`)
@@ -393,6 +400,7 @@ async function tick() {
     document.getElementById("banner").style.display = "none";
     const stale = st && !st.finishedAt && Date.now() - lastPaint > 10000; // keeps the clocks and silences fresh
     if (sText === stSig && aText === agSig && !stale) return;
+    if (String(getSelection()).length) return; // a repaint would drop the text the person is selecting: next tick
     stSig = sText; agSig = aText;
     st = JSON.parse(sText);
     files = JSON.parse(aText);

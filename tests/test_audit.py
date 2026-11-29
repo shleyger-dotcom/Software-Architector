@@ -122,6 +122,25 @@ class SastTest(ScanBase):
         self.assertFalse([f for f in fs if TOKEN in f["msg"]])
 
 
+class MultiLineAndProseTest(ScanBase):
+    def test_a_safe_argument_on_the_next_line_counts(self):
+        fs = self.scan({"src/a.py": "import yaml, hashlib\nyaml.load(\n    f,\n    Loader=yaml.SafeLoader)\n"
+                                    "hashlib.md5(\n    b'x', usedforsecurity=False)\n",
+                        "src/b.py": "import yaml\nyaml.load(\n    f)\nx = 1\n"})
+        self.assertEqual([(f["file"], f["line"]) for f in self.of(fs, "yaml-load")], [("src/b.py", 2)])
+        self.assertEqual(self.of(fs, "weak-hash"), [])
+
+    def test_a_comment_in_sentences_is_no_commented_out_code(self):
+        prose = "# x = the number of items\n# y = the size of a page;\n# z = what the user typed last\ndef f():\n    return 1\n"
+        code = "# x = load(path)\n# y = x + 1\n# print(y)\ndef g():\n    return 2\n"
+        fs = self.scan({"src/p.py": prose, "src/c.py": code})
+        self.assertEqual([f["file"] for f in self.of(fs, "commented-code")], ["src/c.py"])
+
+    def test_a_comment_between_decorator_and_def_keeps_the_decorator(self):
+        fs = self.scan({"src/routes.py": "@app.get('/x')\n# the health check\ndef handler():\n    return 1\n"})
+        self.assertEqual(self.of(fs, "unused-export"), [])
+
+
 class DeadCodeTest(ScanBase):
     def test_debug_leftovers(self):
         fs = self.scan({"src/a.py": "breakpoint()\nimport pdb; pdb.set_trace()\nlogger.debug(x)\n",
@@ -244,8 +263,17 @@ class ToolTest(Base):
 
     def test_no_dependency_manifest_runs_no_tool(self):
         run = FakeRunner({})
-        self.assertEqual(audit.run_tools(self.root, ["src/a.py", "sub/package-lock.json"], {}, runner=run), ({}, []))
+        self.assertEqual(audit.run_tools(self.root, ["src/a.py", "node_modules/x/package-lock.json"], {}, runner=run), ({}, []))
         self.assertEqual(run.calls, [])
+
+    def test_a_manifest_in_a_subfolder_is_scanned_there_and_an_unknown_lock_is_named(self):
+        run = FakeRunner({"npm": (1, json.dumps(NPM))})
+        tools, fs = audit.run_tools(self.root, ["web/package-lock.json", "web/pnpm-lock.yaml", "go.sum"], {}, runner=run)
+        self.assertEqual(tools, {"npm (web)": "ran", "web/pnpm-lock.yaml": "unsupported", "go.sum": "unsupported"})
+        self.assertEqual(run.calls[0][1], self.root / "web")
+        self.assertEqual({f["file"] for f in fs}, {"web/package-lock.json"})
+        self.assertIn("not checked: go.sum, web/pnpm-lock.yaml", audit.summary({"head": "a" * 7, "findings": [],
+                                                                                "tools": tools}))
 
     def test_the_real_runner_uses_an_argument_list_no_shell_and_a_timeout(self):
         done = subprocess.CompletedProcess([], 0, stdout=json.dumps({"vulnerabilities": {}}), stderr="")
@@ -339,6 +367,16 @@ class AuditCommandTest(Delivery):
             self.agent_ran("bv-reviewer", last=f"- **DROP**: the TODO [{fid}] — out of scope")
         self.bv("audit", "--accept", fid, "--note", "negative numbers are out of scope")
         self.assertEqual(self.state()["audit"]["accepted"], {fid: "negative numbers are out of scope"})
+
+    def test_the_audit_reads_head_not_the_working_tree(self):
+        """The record says HEAD: an uncommitted edit can neither hide a finding of HEAD nor add one HEAD does not have."""
+        self.to_review(app=APP + "import hashlib\nH = hashlib.md5(b'x')\n")
+        self.touch("src/app.py", APP + "X = eval('1')\n")  # the weak hash gone, an eval added: neither committed
+        out = self.bv("audit")
+        rules = [f["rule"] for f in self.state()["audit"]["findings"]]
+        self.assertIn("weak-hash", rules)
+        self.assertNotIn("eval", rules)
+        self.assertIn("not audited", out)
 
     def test_a_secret_committed_before_the_run_is_found_at_delivery(self):
         for args in (["init", "-q"], ["add", "old/settings.py"], ["commit", "-q", "-m", "old work"]):

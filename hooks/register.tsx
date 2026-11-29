@@ -6,8 +6,6 @@ import type { EngineInterface as Engine, Register } from 'claude-code'
 import type { PanelView } from '../types'
 
 const PANE = 'software-architector'
-const COMMAND = 'bv-panel'
-const WEB_COMMAND = 'bv-web'
 const OUT_SHOWN = 60_000 // a tree draws 100 000 characters at most; the rest stays in the file
 const ACTIONS_SHOWN = 200
 const SILENCE_S = 300 // a running agent quiet this long is flagged: a long test run, or a stuck agent
@@ -24,8 +22,10 @@ type Ticket = { id: string; title: string; status: string; commit?: string; wave
   tests?: { passed: number; failed: number } | null; repairs?: number; retries?: number
   startedAt?: string | null; finishedAt?: string | null }
 type Gate = { ok: boolean; at?: string } | null
+type Finding = { id: string; sev: string }
+type Audit = { head: string; findings: Finding[]; accepted?: Record<string, string> | null }
 type RunState = { title: string; dir: string; finishedAt: string | null; result?: string | null; accepted?: boolean | null
-  unproven?: string[]; mode?: string
+  unproven?: string[]; mode?: string; guard?: string | null; audit?: Audit | null
   depth?: string; tier?: string | null; startedAt?: string; updatedAt?: string
   stages: Stage[]; tickets: Ticket[]; gates: Record<string, Gate> }
 type Ev = { t: string; k: string; tool?: string; s?: string; ok?: boolean; out?: string; chars?: number
@@ -115,6 +115,23 @@ function redThenGreen(acts: Ev[]) {
   return out
 }
 
+// The ticket an agent works on, read from its description as the guard reads it: "Ticket 1: …", "T02", "task #3".
+export function ticketOf(desc: string, tickets: Ticket[]) {
+  const m = /(?:task\w*|ticket\w*)\s*#?\s*(F?\d+)\b|\bT(F?\d+)\b/i.exec(desc)
+  const x = (m?.[1] ?? m?.[2])?.toUpperCase()
+  if (!x) return undefined
+  const id = /^\d+$/.test(x) ? x.padStart(2, '0') : x
+  return tickets.find(t => t.id === id)?.id
+}
+
+// The branch audit in one line: counts by severity and what still blocks the delivery.
+function auditLine(au: Audit) {
+  const n = (sev: string) => au.findings.filter(f => f.sev === sev).length
+  const open = au.findings.filter(f => (f.sev === 'blocker' || f.sev === 'high') && !au.accepted?.[f.id]).length
+  return { text: `Audit ${au.head.slice(0, 7)}: blocker ${n('blocker')} · high ${n('high')} · medium ${n('medium')} · low ${n('low')}`
+    + (open ? ` · open blocking ${open}` : ''), open }
+}
+
 function toAgents(files: Record<string, Ev[]>, tickets: Ticket[]): Agent[] {
   const spawns = new Map<string, Ev>()
   for (const evs of Object.values(files)) for (const e of evs) if (e.spawned) spawns.set(e.spawned, e)
@@ -128,7 +145,7 @@ function toAgents(files: Record<string, Ev[]>, tickets: Ticket[]): Agent[] {
     const acts = events.filter(e => e.k === 'tool' || e.k === 'deny')
     const soft = redThenGreen(acts)
     // shortcut: the ticket is found by its id in the spawn description ("Ticket 01: …", "T01 …"); record it on spawn if ids collide
-    const ticket = desc ? tickets.find(t => new RegExp(`\\bT?${t.id}\\b`, 'i').test(desc))?.id : undefined
+    const ticket = desc ? ticketOf(desc, tickets) : undefined
     return { id, type, title, events, acts, running: id !== 'main' && !!start && !stop, started: start?.t ?? events[0]?.t,
       stopped: stop?.t, tokens: spawn?.tokens, ms: spawn?.ms, ticket, soft,
       hard: acts.filter(e => e.k === 'tool' && e.ok === false).length - soft.size,
@@ -184,7 +201,7 @@ function ticketInfo(t: Ticket) {
 
 async function open($: Engine, focus: boolean) {
   const r = await $.ui.open({ id: PANE, title: 'Software-Architector', ...(focus ? { focus: true as const } : {}) })
-  await update($, isOpen, () => true)
+  await update($, isOpen, () => r.isPlaced) // a pane no surface draws is not open: its toasts must still come
   await update($, isPlaced, () => r.isPlaced)
   return r
 }
@@ -236,8 +253,9 @@ function alerts(run: Run): Map<string, string> {
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
-    await $.command.register({ name: COMMAND, description: 'Software-Architector: open the run panel' })
-    await $.command.register({ name: WEB_COMMAND, description: 'Software-Architector: open the web dashboard in the browser' })
+    // literal names, here and in the matchers: that is how the engine knows these hooks answer their own commands
+    await $.command.register({ name: 'bv-panel', description: 'Software-Architector: open the run panel' })
+    await $.command.register({ name: 'bv-web', description: 'Software-Architector: open the web dashboard in the browser' })
     let sig = ''
     let seen: Set<string> | null = null
     $.clock.every(2000, () => {
@@ -259,7 +277,7 @@ export const register: Register = on => {
         if (seen && !(await read($, isOpen))) {
           const fresh = [...found].filter(([k]) => !seen?.has(k))
           const last = fresh.at(-1)
-          if (last) $.ui.toast(`${last[1]} — /${COMMAND}`)
+          if (last) $.ui.toast(`${last[1]} — /bv-panel`)
         }
         seen = new Set(found.keys())
       })().catch(() => undefined) // the next tick tries again
@@ -272,7 +290,7 @@ export const register: Register = on => {
     return next(e)
   })
 
-  on('command.run', { command: COMMAND }, async $ => {
+  on('command.run', { command: 'bv-panel' }, async $ => {
     try {
       const r = await open($, true)
       if (r.isPlaced) return { text: 'Software-Architector panel opened.' }
@@ -284,12 +302,12 @@ export const register: Register = on => {
     }
   })
 
-  on('command.run', { command: WEB_COMMAND }, async $ => ({ text: await openWeb($) }))
+  on('command.run', { command: 'bv-web' }, async $ => ({ text: await openWeb($) }))
 
   on('ui.close', { id: PANE }, async ($, e, next) => {
     await update($, isOpen, () => false).catch(() => undefined) // closing must never be held up by our state
     return next(e)
-  })
+  }).catch(($, e, next) => next(e)) // a failure here must never keep the pane from closing (a call made is replayed)
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const run = await readRun($)
@@ -513,6 +531,9 @@ export const register: Register = on => {
           </Box>
         )}
 
+        {st.guard === 'off' && !st.finishedAt &&
+          <Text color="error" bold wrap="wrap">⚠ The run guard is off (guard=off): no bans and no journal</Text>}
+
         <Text> </Text>
         <Text bold>Gates</Text>
         {Object.entries(st.gates).map(([g, x]) => {
@@ -524,6 +545,8 @@ export const register: Register = on => {
             </Text>
           )
         })}
+
+        {st.audit && <Text color={auditLine(st.audit).open ? 'error' : 'inactive'} wrap="wrap">{auditLine(st.audit).text}</Text>}
 
         <Text> </Text>
         <Text bold>Stages{tk.length ? ` · tickets ${tk.filter(t => t.status === 'done').length}/${tk.length}` : ''}</Text>

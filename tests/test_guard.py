@@ -27,7 +27,7 @@ class GuardBase(unittest.TestCase):
         (self.root / ".software-architector").mkdir()
         flying = {"id": "01", "status": "in-progress", "zone": ["src/", "game.js", "tests/"]}
         (self.root / ".software-architector" / "state.json").write_text(json.dumps(
-            {"finishedAt": None, "tickets": [flying]}), "utf-8")
+            {"finishedAt": None, "dir": "runs/r", "tickets": [flying]}), "utf-8")
         self.st = guard.active_state(self.root)
 
     def tearDown(self):
@@ -624,6 +624,129 @@ class EscapeHatchTest(GuardBase):
         code, out, err = hook(agent_id="a1", agent_type="software-architector:bv-executor")
         self.assertEqual((code, out), (2, ""))
         self.assertIn("only the user allows this", err)
+
+    def test_a_flag_inside_a_text_is_no_escape_hatch(self):
+        for cmd in ('bv finish --result "works without --use-real-env"', 'bv add concerns "ask before guard=off"'):
+            self.assertIsNone(self.hatch(cmd, mode="full"), cmd)
+        for cmd in ('bv verify "--use-real-env"', "bv verify --use-real-env=1"):
+            self.assertEqual(self.hatch(cmd, mode="full")[0], "deny", cmd)
+
+
+class AuditFollowUpTest(GuardBase):
+    """The guard gaps of the plugin audit: each was a way past a rail, or a rail in the way of honest work."""
+
+    def at(self, tool, agent=None, cwd=None, **ti):
+        data = {"tool_name": tool, "tool_input": ti, "cwd": str(cwd or self.root)}
+        if agent:
+            data.update(agent_id="a1", agent_type=f"software-architector:{agent}")
+        return guard.decide(data, self.root, self.st)
+
+    def test_an_apostrophe_in_a_comment_hides_no_command(self):
+        self.assertIn("does not write project code", self.decide("Bash", command="# don't\ncp a src/x.py\n# won't"))
+        self.assertIn("only reads", self.decide("Bash", "bv-reviewer", command="ls # it's\nrm -f x # isn't"))
+        self.assertIsNone(self.decide("Bash", "bv-reviewer", command="git log # don't worry\ngit diff"))
+        self.assertIsNone(self.decide("Bash", "bv-reviewer", command="echo 'a # b' && git status"))
+
+    def test_downloads_archives_and_pathlib_write_too(self):
+        for cmd in ("curl -s -o page.html http://x", "wget http://x/a.zip", "tar -xf a.tar", "tar xzf a.tgz", "unzip a.zip",
+                    "sed -e s/a/b/ -i f.txt", "sed --in-place s/a/b/ f.txt",
+                    "python -c \"from pathlib import Path; Path('x').unlink()\"",
+                    "node -e \"require('child_process').execSync('rm -rf src')\"",
+                    "Invoke-WebRequest http://x -OutFile a.zip"):
+            self.assertIn("only reads", self.decide("Bash", "bv-reviewer", command=cmd), cmd)
+        for cmd in ("curl -s http://localhost:3000/health", "tar -tf archive.tgz", "sed -n 1,5p f.txt",
+                    "node -e \"console.log('a'.replace('a', 'b'))\""):
+            self.assertIsNone(self.decide("Bash", "bv-reviewer", command=cmd), cmd)
+
+    def test_an_executor_downloads_and_dotnet_writes_only_into_its_zone(self):
+        for cmd in ("curl -o src/vendor.js http://x", '[IO.File]::WriteAllText("src/a.py", "x")',
+                    "cd src && unzip -d assets a.zip"):
+            self.assertIsNone(self.decide("PowerShell" if "[IO" in cmd else "Bash", "bv-executor", command=cmd), cmd)
+        for cmd in ("curl -o other/vendor.js http://x", "curl -O http://x/a.js", "unzip a.zip",
+                    "tar -xf a.tar -C other", '[IO.File]::WriteAllText("other/a.py", "x")',
+                    "[IO.File]::WriteAllText($p, 'x')", '[IO.File]::Copy("src/a.py", "other/a.py")'):
+            self.assertIsNotNone(self.decide("PowerShell" if "[IO" in cmd else "Bash", "bv-executor", command=cmd), cmd)
+
+    def test_text_in_a_bv_call_or_an_echo_is_not_a_command(self):
+        self.assertIsNone(self.decide("Bash", command='bv add concerns "avoid git push and reading .env"'))
+        self.assertIsNone(self.decide("Bash", command='echo "see .software-architector for details" > '
+                                                       '.software-architector/runs/r/n.txt'))
+        for cmd in ('cp a ".software-architector/state.json"', 'rm -rf ".software-architector"',
+                    "cd .software-architector && rm -rf live"):
+            self.assertIn("Only bv and the hooks", self.decide("Bash", command=cmd), cmd)
+        self.assertIn("git push", self.decide("Bash", command='bv status && git push'))
+
+    def test_outside_the_project_only_temp_and_claude_memory_are_written(self):
+        home = Path.home()
+        self.assertIn("outside the project", self.decide("Write", file_path=str(home / ".bashrc"), content="x"))
+        self.assertIn("outside the project", self.decide("Bash", "bv-executor",
+                                                         command=f"cp src/a.py {(home / 'other-repo' / 'a.py').as_posix()}"))
+        self.assertIsNone(self.decide("Write", file_path=str(Path(tempfile.gettempdir()) / "n.md"), content="x"))
+        self.assertIsNone(self.decide("Write", file_path=str(home / ".claude" / "projects" / "p" / "memory" / "m.md"),
+                                      content="x"))
+        self.assertIsNone(self.decide("Bash", command="npm test > /dev/null 2>&1"))
+
+    def test_a_relative_path_is_read_from_the_tool_s_own_folder(self):
+        self.assertIsNone(self.at("Bash", "bv-executor", cwd=self.root / "src", command="echo x > a.py"))
+        self.assertIsNotNone(self.at("Bash", "bv-executor", command="echo x > a.py"))
+        self.assertIsNone(self.at("Write", "bv-executor", cwd=self.root / "src", file_path="b.py", content="x"))
+
+    def test_the_final_phase_writers_keep_to_their_files(self):
+        self.assertIsNone(self.decide("Write", "bv-adr", file_path=self.p("docs/adr/0001-db.md"), content="x"))
+        self.assertIsNone(self.decide("Write", "bv-adr", file_path=self.p("CONTEXT.md"), content="x"))
+        self.assertIn("bv-adr writes only", self.decide("Write", "bv-adr", file_path=self.p("src/app.py"), content="x"))
+        self.assertIsNone(self.decide("Edit", "bv-memory", file_path=self.p("AGENTS.md"), new_string="x"))
+        self.assertIsNone(self.decide("Write", "bv-memory", file_path=self.p(".software-architector/runs/r/memory-proposal.md"),
+                                      content="x"))
+        self.assertIn("bv-memory writes only", self.decide("Edit", "bv-memory", file_path=self.p("src/a.py"), new_string="x"))
+        self.assertIn("only reads", self.decide("Bash", "bv-memory", command="echo x > src/a.py"))
+        self.assertIsNone(self.decide("Bash", "bv-memory", command="git log --oneline -5"))
+
+    def test_env_globs_are_env_and_templates_are_not(self):
+        for tool, ti in (("Grep", {"pattern": "KEY", "glob": ".env*"}), ("Glob", {"pattern": "**/.env*"}),
+                         ("Glob", {"pattern": ".*"}), ("Grep", {"pattern": "KEY", "glob": ".e?v"})):
+            self.assertIn(".env", self.decide(tool, **ti), ti)
+        for name in (".env.sample", ".env.template", ".env.dist"):
+            self.assertIsNone(self.decide("Read", file_path=self.p(name)), name)
+            self.assertIn("secret", self.decide("Write", "bv-executor", file_path=self.p(name), content=GH), name)
+            self.assertIsNone(self.decide("Bash", "bv-reviewer", command=f"cat {name}"), name)
+
+    def test_a_subagent_starts_no_skill_and_no_agent(self):
+        for tool, ti in (("Skill", {"skill": "x"}), ("Agent", {"subagent_type": "software-architector:bv-executor"})):
+            self.assertIn("no skills and no agents", self.decide(tool, "bv-executor", **ti))
+        self.assertIsNone(self.decide("Skill", skill="software-architector:build"))
+        matcher = json.loads((Path(__file__).resolve().parents[1] / "hooks" / "hooks.json").read_text("utf-8"))
+        self.assertIn("Skill", matcher["hooks"]["PreToolUse"][0]["matcher"].split("|"))
+
+    def test_a_crash_of_the_hook_denies_a_write_and_lets_a_read_pass(self):
+        def hook(tool):
+            payload = {"tool_name": tool, "tool_input": {}, "cwd": str(self.root)}
+            with mock.patch("sys.stdin", io.StringIO(json.dumps(payload))), redirect_stderr(io.StringIO()) as err, \
+                    mock.patch.object(guard, "hook_event", side_effect=ValueError("embedded null byte")):
+                return guard.run_hook("pre-tool"), err.getvalue()
+        code, err = hook("Write")
+        self.assertEqual(code, 2)
+        self.assertIn("crashed", err)
+        self.assertEqual(hook("Read")[0], 0)
+        with mock.patch("sys.stdin", io.StringIO("[]")):
+            self.assertEqual(guard.run_hook("pre-tool"), 0)
+
+    def test_an_executor_of_an_unknown_ticket_gets_no_zone_while_several_fly(self):
+        two = [{"id": "01", "status": "in-progress", "zone": ["src/"]}, {"id": "02", "status": "in-progress", "zone": ["lib/"]}]
+        self.st = {**self.st, "tickets": two}
+        self.assertIn("several are in flight", self.decide("Write", "bv-executor", file_path=self.p("lib/a.py"), content="x"))
+        self.st = {**self.st, "tickets": two[:1]}
+        self.assertIsNone(self.decide("Write", "bv-executor", file_path=self.p("src/a.py"), content="x"))
+
+    def test_only_this_run_s_brief_is_open_to_the_checkers(self):
+        here = ".software-architector/runs/r/"
+        self.assertIsNone(self.decide("Read", "bv-coverage", file_path=self.p(here + "spec.md")))
+        for path in (here + "spec.md.bak", ".software-architector/runs/old/brief-1.md", here + "brief-1.md.orig"):
+            self.assertIsNotNone(self.decide("Read", "bv-coverage", file_path=self.p(path)), path)
+
+    def test_a_two_letter_password_in_a_url_is_a_secret(self):
+        self.assertEqual(guard.find_secret("postgres://admin:pw@db.prod.example.com/app"), "password in a URL")
+        self.assertIsNone(guard.find_secret("postgres://app:pw@localhost/app"))
 
 
 if __name__ == "__main__":

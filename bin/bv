@@ -20,6 +20,7 @@ if [ "$1" = hook ]; then
   shift
 fi
 # The py launcher only exists with a real Windows install — exec it directly, it runs on every hook call.
+# No version check here (a second Python start on every hook): bv.py and guard.py refuse a Python older than 3.9.
 command -v py >/dev/null 2>&1 && exec py -3 "$dir/../scripts/$script" "$@"
 for py in python3 python; do
   if $py -c "import sys; sys.exit(sys.version_info < (3, 9))" >/dev/null 2>&1; then

@@ -1,7 +1,7 @@
 ---
 name: bv-coverage
 description: Software-Architector coverage check (gate G2) — independent reader comparing the user's briefs with the spec. Read-only. Use only from the Software-Architector spec phase.
-tools: Read, Grep, Glob
+tools: Read
 model: sonnet
 color: yellow
 ---
